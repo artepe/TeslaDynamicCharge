@@ -1,0 +1,58 @@
+# Lovelace cards for EV charging load management.
+# Paste into a dashboard view (raw config editor). Adjust the map entity name.
+type: vertical-stack
+cards:
+  - type: entities
+    title: EV charge control
+    show_header_toggle: false
+    entities:
+      - entity: input_boolean.evc_master_enable
+        name: Master
+      - type: divider
+      - entity: input_boolean.evc_loadbalance_enable
+        name: Load balancing (main fuse)
+      - entity: input_boolean.evc_spot_enable
+        name: Spot-price control
+      - entity: input_boolean.evc_window_enable
+        name: Time window
+      - type: divider
+      - entity: binary_sensor.ev_charging_allowed
+        name: Charging allowed now
+      - entity: sensor.ev_target_charge_current
+        name: Target current
+
+  - type: entities
+    title: Limits & tuning
+    entities:
+      - input_number.evc_fuse_limit_a
+      - input_number.evc_margin_a
+      - input_number.evc_min_a
+      - input_number.evc_max_a
+      - input_number.evc_spot_threshold_c
+      - input_datetime.evc_window_start
+      - input_datetime.evc_window_end
+
+  - type: glance
+    title: Live
+    entities:
+      - entity: sensor.ev_house_max_phase_current
+        name: Max phase
+      - entity: number.charge_current
+        name: Charge A
+      - entity: sensor.ev_spot_price_c_kwh
+        name: Price
+      - entity: sensor.battery_level
+        name: SoC
+      - entity: sensor.charging
+        name: State
+
+  - type: history-graph
+    hours_to_show: 24
+    entities:
+      - sensor.ev_house_max_phase_current
+      - number.charge_current
+
+  # Location (edit to your device_tracker)
+  - type: map
+    entities:
+      - device_tracker.tesla_location

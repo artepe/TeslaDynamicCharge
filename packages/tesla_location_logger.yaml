@@ -1,0 +1,50 @@
+# =============================================================================
+# Tesla location logger for Home Assistant.
+#
+# Exposes last known location / speed / odometer as a sensor, and writes every
+# location change to the Logbook. Home Assistant's recorder keeps the history;
+# add a Map card to see the trail.
+#
+# >>> EDIT THESE to match your vehicle (from the Tesla Fleet integration):
+#   device_tracker.tesla_location   the car's location tracker
+#   sensor.speed                     (optional) speed sensor
+#   sensor.odometer                  (optional) odometer sensor
+# =============================================================================
+
+template:
+  - sensor:
+      - name: Tesla last location
+        unique_id: tesla_last_location
+        state: >-
+          {{ states('device_tracker.tesla_location') }}
+        attributes:
+          latitude: "{{ state_attr('device_tracker.tesla_location','latitude') }}"
+          longitude: "{{ state_attr('device_tracker.tesla_location','longitude') }}"
+          gps_accuracy: "{{ state_attr('device_tracker.tesla_location','gps_accuracy') }}"
+          speed: "{{ states('sensor.speed') }}"
+          odometer: "{{ states('sensor.odometer') }}"
+          updated: "{{ now().isoformat() }}"
+
+automation:
+  - id: tesla_location_logbook
+    alias: Tesla location logger
+    description: Write each Tesla location change to the Logbook.
+    mode: queued
+    max: 20
+    triggers:
+      - trigger: state
+        entity_id: device_tracker.tesla_location
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ trigger.to_state is not none
+             and trigger.to_state.state not in ['unknown','unavailable'] }}
+    actions:
+      - action: logbook.log
+        data:
+          name: Tesla location
+          entity_id: device_tracker.tesla_location
+          message: >-
+            moved to {{ trigger.to_state.state }}
+            ({{ state_attr('device_tracker.tesla_location','latitude') }},
+             {{ state_attr('device_tracker.tesla_location','longitude') }})

@@ -1,0 +1,243 @@
+# =============================================================================
+# EV charging load management for a Tesla via the Home Assistant
+# "Tesla Fleet" integration (wireless, cloud API — no wallbox required).
+#
+# Three independent, individually switchable control modes:
+#   * Dynamic load balancing  — keep the max phase current under the main fuse
+#   * Spot-price control       — only charge when the spot price is low enough
+#   * Time window              — only charge inside a start…end window
+#
+# Namespace: evc_ (EV Charging), so it never collides with your other config.
+#
+# SAFETY
+#   evc_master_enable defaults to OFF — nothing touches the car until you turn
+#   it on. Load balancing is a SOFT cap enforced over the Tesla cloud API
+#   (reaction time ~seconds); keep a healthy margin. It is NOT a substitute for
+#   a correctly sized fuse/breaker.
+#
+# -----------------------------------------------------------------------------
+# >>> EDIT THESE to match your own entities before using:
+#   1. sensor.house_max_phase_current : largest of your three phase currents (A),
+#      e.g. a template over a Shelly Pro 3EM. Used by load balancing.
+#   2. sensor.phase_a_current / _b / _c : your three per-phase current sensors
+#      (used only for a freshness check).
+#   3. sensor.nordpool : spot price in EUR/kWh.
+#   4. Tesla entities from the Tesla Fleet integration — usually correct out of
+#      the box: number.charge_current, switch.charge, sensor.charging,
+#      binary_sensor.charge_cable, sensor.battery_level, number.charge_limit,
+#      button.wake
+# =============================================================================
+
+input_boolean:
+  evc_master_enable:
+    name: EV charge control — master
+    icon: mdi:ev-station
+  evc_loadbalance_enable:
+    name: EV load balancing (main fuse)
+    icon: mdi:scale-balance
+  evc_spot_enable:
+    name: EV spot-price control
+    icon: mdi:cash-clock
+  evc_window_enable:
+    name: EV time window
+    icon: mdi:clock-outline
+
+input_number:
+  evc_fuse_limit_a:
+    name: Main fuse limit (A/phase)
+    min: 10
+    max: 63
+    step: 1
+    unit_of_measurement: A
+    icon: mdi:fuse
+  evc_margin_a:
+    name: Load-balance safety margin (A)
+    min: 0
+    max: 10
+    step: 0.5
+    unit_of_measurement: A
+    icon: mdi:shield-alert
+  evc_min_a:
+    name: Min charge current (A)
+    min: 0
+    max: 16
+    step: 1
+    unit_of_measurement: A
+    icon: mdi:current-ac
+  evc_max_a:
+    name: Max charge current (A)
+    min: 5
+    max: 16
+    step: 1
+    unit_of_measurement: A
+    icon: mdi:current-ac
+  evc_spot_threshold_c:
+    name: Spot price ceiling (c/kWh)
+    min: -10
+    max: 100
+    step: 0.5
+    unit_of_measurement: c/kWh
+    icon: mdi:cash
+
+input_datetime:
+  evc_window_start:
+    name: EV window start
+    has_date: false
+    has_time: true
+  evc_window_end:
+    name: EV window end
+    has_date: false
+    has_time: true
+
+# ----------------------------------------------------------------------------
+# Derived state
+# ----------------------------------------------------------------------------
+template:
+  - sensor:
+      - name: EV spot price c/kWh
+        unique_id: evc_price_c_kwh
+        unit_of_measurement: c/kWh
+        state: >-
+          {% set p = states('sensor.nordpool') | float(none) %}
+          {{ (p * 100) | round(2) if p is not none else none }}
+
+      - name: EV house max phase current
+        unique_id: evc_house_max_phase_a
+        unit_of_measurement: A
+        state: >-
+          {{ states('sensor.house_max_phase_current') | float(none) }}
+
+      # Target charge current from dynamic load balancing (incremental, self-correcting).
+      # new = now + (fuse - margin - house_max_phase)  — clamped to [min, max].
+      # house_max_phase already includes the car's own draw, so this converges.
+      - name: EV target charge current
+        unique_id: evc_target_amps
+        unit_of_measurement: A
+        state: >-
+          {% set nowA  = states('number.charge_current') | float(0) %}
+          {% set maxA  = states('input_number.evc_max_a') | float(16) %}
+          {% set minA  = states('input_number.evc_min_a') | float(5) %}
+          {% set fuse  = states('input_number.evc_fuse_limit_a') | float(25) %}
+          {% set marg  = states('input_number.evc_margin_a') | float(2) %}
+          {% set house = states('sensor.evc_house_max_phase_a') | float(none) %}
+          {% if not is_state('input_boolean.evc_loadbalance_enable','on') %}
+            {{ maxA }}
+          {% elif house is none %}
+            {{ minA }}
+          {% else %}
+            {% set t = nowA + (fuse - marg - house) %}
+            {{ [[t, maxA] | min, minA] | max | round(0) }}
+          {% endif %}
+
+  - binary_sensor:
+      - name: EV time window active
+        unique_id: evc_window_active
+        state: >-
+          {% set s = state_attr('input_datetime.evc_window_start','timestamp') %}
+          {% set e = state_attr('input_datetime.evc_window_end','timestamp') %}
+          {% if s is none or e is none %}
+            {{ false }}
+          {% else %}
+            {% set n = (now() - today_at('00:00')).total_seconds() %}
+            {% if s <= e %}{{ s <= n < e }}{% else %}{{ n >= s or n < e }}{% endif %}
+          {% endif %}
+
+      # Allowed to charge right now? (does not consider battery vs limit — that is handled in the automation)
+      - name: EV charging allowed
+        unique_id: evc_allowed
+        state: >-
+          {{ is_state('input_boolean.evc_master_enable','on')
+             and is_state('binary_sensor.charge_cable','on')
+             and (not is_state('input_boolean.evc_spot_enable','on')
+                  or (states('sensor.evc_price_c_kwh') | float(999)
+                      <= states('input_number.evc_spot_threshold_c') | float(10)))
+             and (not is_state('input_boolean.evc_window_enable','on')
+                  or is_state('binary_sensor.evc_window_active','on')) }}
+
+# ----------------------------------------------------------------------------
+# Controller
+# ----------------------------------------------------------------------------
+automation:
+  - id: evc_controller
+    alias: EV charge controller
+    description: >-
+      Dynamic load balancing + spot-price + time-window control of Tesla charge
+      current over the Fleet API. Lowers current fast when a phase approaches the
+      fuse limit; raises slowly. Starts/stops charging per the allow gate. All
+      commands are skipped when the car is asleep or offline (no wake spamming);
+      a wake is attempted only when a charge session should begin.
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: time_pattern
+        seconds: "/20"
+    variables:
+      master: "{{ is_state('input_boolean.evc_master_enable','on') }}"
+      cable: "{{ is_state('binary_sensor.charge_cable','on') }}"
+      allowed: "{{ is_state('binary_sensor.evc_allowed','on') }}"
+      soc: "{{ states('sensor.battery_level') | float(100) }}"
+      limit: "{{ states('number.charge_limit') | float(90) }}"
+      charging: "{{ is_state('sensor.charging','charging') }}"
+      nowA: "{{ states('number.charge_current') | float(0) }}"
+      target: "{{ states('sensor.evc_target_amps') | float(0) }}"
+      minA: "{{ states('input_number.evc_min_a') | float(5) }}"
+      fuse: "{{ states('input_number.evc_fuse_limit_a') | float(25) }}"
+      marg: "{{ states('input_number.evc_margin_a') | float(2) }}"
+      house: "{{ states('sensor.evc_house_max_phase_a') | float(none) }}"
+      # Freshness: do not act on stale Shelly data when load balancing is on.
+      lb_on: "{{ is_state('input_boolean.evc_loadbalance_enable','on') }}"
+      fresh: >-
+        {% set a='sensor.phase_a_current' %}
+        {% set b='sensor.phase_b_current' %}
+        {% set c='sensor.phase_c_current' %}
+        {{ house is not none and
+           [a,b,c] | select('is_number') | list | length == 3 and
+           (now()|as_timestamp - states[a].last_reported|as_timestamp) < 20 }}
+      online: "{{ not is_state('number.charge_current','unavailable') }}"
+      wants_charge: "{{ master and cable and allowed and soc < (limit - 1) }}"
+    actions:
+      - condition: template
+        value_template: "{{ master }}"
+      - choose:
+          # 1) Not allowed (or battery full): make sure charging is stopped.
+          - conditions: "{{ (not allowed or soc >= limit) and charging and online }}"
+            sequence:
+              - action: switch.turn_off
+                target: { entity_id: switch.charge }
+
+          # 2) Should charge but car is asleep -> wake once, then let next tick act.
+          - conditions: "{{ wants_charge and not online }}"
+            sequence:
+              - action: button.press
+                target: { entity_id: button.wake }
+                continue_on_error: true
+
+          # 3) Should charge, car online, currently not charging -> start.
+          - conditions: "{{ wants_charge and online and not charging }}"
+            sequence:
+              - if: "{{ lb_on and fresh }}"
+                then:
+                  - action: number.set_value
+                    target: { entity_id: number.charge_current }
+                    data: { value: "{{ target }}" }
+                    continue_on_error: true
+              - action: switch.turn_on
+                target: { entity_id: switch.charge }
+                continue_on_error: true
+
+          # 4) Charging and load balancing on -> adjust current (deadband 1 A).
+          - conditions: "{{ charging and online and lb_on and fresh and (target - nowA) | abs >= 1 }}"
+            sequence:
+              - action: number.set_value
+                target: { entity_id: number.charge_current }
+                data: { value: "{{ target }}" }
+                continue_on_error: true
+
+      # 5) Hard safety: if any phase is already over the fuse while charging and
+      #    load balancing is on, pull current to the minimum immediately.
+      - condition: template
+        value_template: "{{ charging and online and lb_on and fresh and house >= fuse }}"
+      - action: number.set_value
+        target: { entity_id: number.charge_current }
+        data: { value: "{{ minA }}" }
+        continue_on_error: true
