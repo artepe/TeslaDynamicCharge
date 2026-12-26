@@ -14,7 +14,7 @@ EXTERNAL = {
     "number.charge_current", "number.charge_limit", "switch.charge", "sensor.charging", "sensor.battery_level",
     "binary_sensor.charge_cable", "binary_sensor.status", "device_tracker.location", "sensor.speed", "sensor.odometer",
 }
-SERVICES = {"input_datetime.set_datetime", "number.set_value", "switch.turn_on", "switch.turn_off"}
+SERVICES = {"input_datetime.set_datetime", "input_number.set_value", "number.set_value", "switch.turn_on", "switch.turn_off"}
 
 
 class References(unittest.TestCase):
@@ -58,11 +58,24 @@ class Balancing(unittest.TestCase):
         w.run(200)
         self.assertTrue(w.real_on)
 
-    def test_raises_slowly(self):
-        w = World(house=5, car_a=6, charging=True).run(600)
-        ups = [c for c in w.commands if c[1] == "set_value"]
-        self.assertEqual([c[2] for c in ups], [8, 10, 12, 14, 16])
-        self.assertTrue(all(b[0] - a[0] >= 60 for a, b in zip(ups, ups[1:])))
+    def test_raises_once_after_five_minutes_of_room(self):
+        w = World(house=14, car_a=9, charging=True).run(300)
+        self.assertEqual(w.commands, [])
+        w.house = 5
+        w.run(280)
+        self.assertEqual(w.commands, [])
+        w.run(320)
+        self.assertEqual([c[1:] for c in w.commands], [("set_value", 16)])
+        self.assertLessEqual(w.total(), 23)
+
+    def test_short_dips_in_house_load_do_not_raise(self):
+        w = World(house=14, car_a=9, charging=True)
+        for _ in range(10):
+            w.house = 5
+            w.run(120)
+            w.house = 14
+            w.run(60)
+        self.assertEqual(w.commands, [])
 
     def test_steady_house_sends_no_commands(self):
         self.assertEqual(World(house=7, car_a=16, charging=True).run(1800).commands, [])
@@ -121,6 +134,66 @@ class CommandEconomy(unittest.TestCase):
         w = World(awake=False, fail=("number.set_value",))
         w.run(1700)
         self.assertLessEqual(len(w.commands), 2)
+
+    def test_retries_back_off_when_every_command_fails(self):
+        w = World(house=8, car_a=15, charging=True, margin=5, fail=("number.set_value",)).run(3600)
+        self.assertLessEqual(len(w.commands), 9)         # was 360
+        self.assertGreaterEqual(len(w.commands), 5)      # but it keeps trying
+        self.assertGreater(float(w.s["input_number.evc_failures"].state), 2)
+
+    def test_one_lost_command_is_repeated_within_half_a_minute(self):
+        w = World(house=5, car_a=16, charging=True, fail=("number.set_value",))
+        w.house = 14
+        while not w.commands:
+            w.run(10)
+        w.fail.clear()
+        w.run(40)
+        self.assertLess(w.real_a, 16)
+        self.assertEqual(float(w.s["input_number.evc_failures"].state), 0)
+
+    def test_current_never_exceeds_what_the_car_allows(self):
+        w = World(house=2, car_a=10, car_max=13).run(600)
+        self.assertTrue(w.real_on)
+        self.assertEqual((w.real_a, w.rejected), (13, 0))
+
+    def test_budget_blocks_starts_and_raises_but_not_lowering_or_stopping(self):
+        def spent(**kw):
+            w = World(car_a=9, budget=0.05, **kw)
+            w.set("input_number.evc_api_cost_today", "0.05")
+            w.set("input_datetime.evc_last_attempt", "x", timestamp=w.t - 60)
+            return w
+        self.assertEqual(spent(house=5).run(900).commands, [])
+        w = spent(house=5, charging=True).run(900)
+        self.assertEqual(w.commands, [])
+        w.house = 15                                     # 24 A, limit 23 A
+        w.run(60)
+        self.assertEqual(w.commands[0][1], "set_value")
+        self.assertLess(w.real_a, 9)
+        w.house = 22
+        w.run(300)
+        self.assertFalse(w.real_on)
+
+    def test_budget_starts_again_the_next_day(self):
+        w = World(budget=0.05)
+        w.set("input_number.evc_api_cost_today", "0.05")
+        w.set("input_datetime.evc_last_attempt", "x", timestamp=w.t - 60)      # 23:00
+        self.assertEqual(w.run(3500).commands, [])
+        self.assertTrue(w.run(300).real_on)
+        self.assertLess(float(w.s["input_number.evc_api_cost_today"].state), 0.01)
+
+    def test_cost_counts_commands_and_wake_ups(self):
+        w = World(house=7, awake=False).run(300)
+        self.assertEqual([c[1] for c in w.commands], ["set_value", "turn_on"])
+        self.assertAlmostEqual(float(w.s["input_number.evc_api_cost_today"].state), 0.022)
+
+    def test_car_that_never_charges_stays_within_the_budget(self):
+        class Refuses(World):
+            def advance(self, seconds):
+                super().advance(seconds)
+                self.real_on = False
+        w = Refuses(house=2, budget=0.05)
+        w.run(3 * 3600)                                  # 23:00-02:00, two calendar days
+        self.assertLessEqual(len(w.commands) * 0.001, 0.05 * 2 + 0.004)
 
     def test_sleeping_car_starts(self):
         self.assertTrue(World(awake=False).run(120).real_on)

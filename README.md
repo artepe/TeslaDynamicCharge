@@ -45,7 +45,9 @@ target = charge_current_now + (fuse_limit − margin − max_phase_current)
          clamped to [min_amps, max_amps]
 ```
 
-- **Lowering** happens at once. Raising is limited to 2 A per minute.
+- **Lowering** happens at once. Raising waits for 5 minutes of room for 3 A more.
+  Both leave 1 A spare, so small load changes need no new command.
+- **The car's own limit** counts: the current never goes above what the car or cable allows.
 - **Starting** needs 5 minutes of room for the minimum current. The first current
   is calculated without the car: `fuse_limit − margin − max_phase_current`.
 - **Pausing:** if even the minimum current does not fit for a minute, charging
@@ -54,12 +56,36 @@ target = charge_current_now + (fuse_limit − margin − max_phase_current)
   charging stops. It does not restart on old data.
 - **Only at home:** nothing is sent unless the car's tracker says `home`, so
   charging elsewhere is left alone. This needs the location scope.
-- **Few commands:** Tesla bills commands and wake-ups, and Home Assistant polls the
-  car only every 10 minutes. A start is tried at most every 5 minutes, or every 15
-  minutes when the car sleeps.
+- **Few commands:** Home Assistant polls the car only every 10 minutes. A start is
+  tried at most every 5 minutes, or every 15 minutes when the car sleeps.
+- **Failed commands** are repeated after 20 s, 1, 2 and 5 minutes, then every 15 minutes.
+  After three failures in a row Home Assistant shows a notification.
+- **Daily budget:** when `evc_api_budget_day` is used up, nothing is started or raised
+  until midnight. Lowering and stopping always work.
 
 While the master switch is on, charging you start by hand is also stopped when the
 price or time window does not allow it. Turn the master switch off to override.
+
+---
+
+## What it costs
+
+Tesla bills API use and gives each account a 10 USD discount every month. Prices in
+December 2026 ([developer.tesla.com](https://developer.tesla.com/)): data request 0.002,
+command 0.001 and wake-up 0.02 USD.
+
+| Use | Roughly per month |
+|-----|-------------------|
+| Polling, car awake 11 h a day | 4 USD |
+| Polling, car always awake (Sentry Mode) | 9 USD |
+| This controller, charging every night | 1.5 USD, never more than about 31 × `evc_api_budget_day` |
+
+The budget covers only this controller's commands and is an estimate. Polling by Home
+Assistant is not included. Check the real usage on the Tesla developer dashboard.
+
+> ⚠️ **If the credit runs out** and no payment method is set, Tesla closes the API until
+> the next month. A charge in progress then continues at its last current, and nothing
+> here can lower or stop it.
 
 ---
 
@@ -133,6 +159,7 @@ Set your limits, then flip on the modes you want:
 | `evc_min_a` | Charging pauses if this does not fit | 5 A |
 | `evc_max_a` | Cap (respect the charger's own circuit!) | ≤ charging-circuit fuse |
 | `evc_spot_threshold_c` | Charge at/below this price | 10 c/kWh |
+| `evc_api_budget_day` | Daily limit for command cost, USD | 0.15 |
 | `evc_window_start/end` | Charging window | 22:00 → 07:00 |
 
 > **Charger circuit vs. main fuse are two different limits.** If your charging

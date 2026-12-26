@@ -24,6 +24,10 @@ cards:
         name: Over limit for a minute
       - entity: input_datetime.evc_last_command
         name: Last start/stop
+      - entity: input_number.evc_api_cost_today
+        name: Command cost today (estimate)
+      - entity: input_number.evc_failures
+        name: Failed commands in a row
 
   - type: entities
     title: Limits & tuning
@@ -33,6 +37,7 @@ cards:
       - input_number.evc_min_a
       - input_number.evc_max_a
       - input_number.evc_spot_threshold_c
+      - input_number.evc_api_budget_day
       - input_datetime.evc_window_start
       - input_datetime.evc_window_end
 

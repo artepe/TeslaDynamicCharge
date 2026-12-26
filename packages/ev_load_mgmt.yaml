@@ -76,6 +76,28 @@ input_number:
     step: 0.5
     unit_of_measurement: c/kWh
     icon: mdi:cash
+  # Commands cost 0.001 USD and wake-ups 0.02 USD (Tesla price list, December 2026).
+  evc_api_budget_day:
+    name: EV command budget per day (USD)
+    min: 0.05
+    max: 1
+    step: 0.01
+    unit_of_measurement: USD
+    icon: mdi:cash-lock
+  # The next two are written by the controller.
+  evc_api_cost_today:
+    name: EV command cost today, estimate (USD)
+    min: 0
+    max: 100
+    step: 0.001
+    unit_of_measurement: USD
+    icon: mdi:cash-minus
+  evc_failures:
+    name: EV failed commands in a row
+    min: 0
+    max: 99
+    step: 1
+    icon: mdi:alert-circle-outline
 
 input_datetime:
   evc_window_start:
@@ -89,6 +111,12 @@ input_datetime:
   # Written by the controller: time of the last start/stop, limits repeated commands.
   evc_last_command:
     name: EV last start/stop command
+    has_date: true
+    has_time: true
+
+  # Written by the controller: time of the last command of any kind, failed ones included.
+  evc_last_attempt:
+    name: EV last command attempt
     has_date: true
     has_time: true
 
@@ -149,6 +177,16 @@ template:
              <= states('input_number.evc_fuse_limit_a') | float(0)
                 - states('input_number.evc_margin_a') | float(2) }}
 
+      # Room for at least 3 A more for 5 minutes while charging. Gates every raise.
+      - name: EV room to raise
+        unique_id: evc_room_raise
+        delay_on: "00:05:00"
+        state: >-
+          {{ is_state('switch.charge','on')
+             and states('sensor.ev_house_max_phase_current') | float(999) + 3
+                 <= states('input_number.evc_fuse_limit_a') | float(0)
+                    - states('input_number.evc_margin_a') | float(2) }}
+
       # Over the limit for a minute while charging. At minimum current this pauses charging.
       - name: EV over limit
         unique_id: evc_over_limit
@@ -167,8 +205,9 @@ automation:
     alias: EV charge controller
     description: >-
       Load balancing, spot-price and time-window control of Tesla charging over the
-      Fleet API. Lowers current at once, raises it at most 2 A per minute, pauses when
-      even the minimum does not fit, and fails safe when the meter goes silent.
+      Fleet API. Lowers current at once, raises it after 5 minutes of room, pauses when
+      even the minimum does not fit, and fails safe when the meter goes silent. Failed
+      commands are retried less and less often, and a daily budget stops starts and raises.
     mode: single
     max_exceeded: silent
     triggers:
@@ -185,8 +224,11 @@ automation:
       awake: "{{ is_state('binary_sensor.status','on') }}"
       lb_on: "{{ is_state('input_boolean.evc_loadbalance_enable','on') }}"
       now_a: "{{ states('number.charge_current') | float(0) }}"
-      min_a: "{{ states('input_number.evc_min_a') | float(5) }}"
-      max_a: "{{ states('input_number.evc_max_a') | float(5) }}"
+      # The car or cable may allow less than evc_max_a. A higher value would be rejected.
+      max_a: >-
+        {{ [states('input_number.evc_max_a') | float(5),
+            state_attr('number.charge_current','max') | float(99)] | min }}
+      min_a: "{{ [states('input_number.evc_min_a') | float(5), max_a] | min }}"
       fuse: "{{ states('input_number.evc_fuse_limit_a') | float(0) }}"
       limit: "{{ fuse - states('input_number.evc_margin_a') | float(2) }}"
       house: "{{ states('sensor.ev_house_max_phase_current') | float(999) }}"
@@ -208,8 +250,18 @@ automation:
       since_amps: >-
         {{ as_timestamp(now()) - as_timestamp(states['number.charge_current'].last_changed)
            if states['number.charge_current'] is not none else 0 }}
-      # stop | start | a new current in A | none
-      decision: >-
+      since_attempt: >-
+        {{ as_timestamp(now()) - state_attr('input_datetime.evc_last_attempt','timestamp') | float(0) }}
+      failures: "{{ states('input_number.evc_failures') | int(0) }}"
+      # Wait after 1, 2, 3, 4 and 5 or more failures in a row.
+      backoff: "{{ [0, 20, 60, 120, 300, 900][[failures, 5] | min] }}"
+      spent: >-
+        {{ states('input_number.evc_api_cost_today') | float(0)
+           if state_attr('input_datetime.evc_last_attempt','timestamp') | float(0)
+              >= as_timestamp(today_at('00:00')) else 0 }}
+      budget_left: "{{ spent < states('input_number.evc_api_budget_day') | float(0.05) }}"
+      # stop | start | a new current in A | none. Changes leave 1 A spare, which saves commands.
+      wanted: >-
         {% if charging %}
           {% if not allowed %}{{ 'stop' if since_command >= 30 else 'none' }}
           {% elif not lb_on %}{{ max_a if now_a != max_a else 'none' }}
@@ -222,14 +274,20 @@ automation:
             {% else %}none{% endif %}
           {% elif now_a > max_a %}{{ max_a }}
           {% elif now_a < min_a %}{{ min_a }}
-          {% elif fits < now_a %}{{ fits if since_amps >= 15 else 'none' }}
-          {% elif fits >= now_a + 2 and now_a < max_a and since_amps >= 60 %}{{ [now_a + 2, max_a] | min }}
+          {% elif fits < now_a %}{{ [fits - 1, min_a] | max if since_amps >= 15 else 'none' }}
+          {% elif fits >= now_a + 3 and now_a < max_a
+                  and is_state('binary_sensor.ev_room_to_raise','on') %}{{ [fits - 1, max_a] | min }}
           {% else %}none{% endif %}
         {% elif allowed and startable and needs_charge
                 and since_command >= (300 if awake else 900)
                 and (not lb_on or (fresh and fits >= min_a
                                    and is_state('binary_sensor.ev_room_to_charge','on'))) %}start
         {% else %}none{% endif %}
+      # Lowering and stopping are never blocked by the budget, only by the retry wait.
+      decision: >-
+        {% if wanted == 'none' or since_attempt < backoff %}none
+        {% elif not budget_left and (wanted == 'start' or (wanted is number and wanted > now_a)) %}none
+        {% else %}{{ wanted }}{% endif %}
     actions:
       # Away from home, or with the master switch off, nothing is ever sent.
       - condition: template
@@ -237,6 +295,17 @@ automation:
           {{ decision != 'none' and is_state('input_boolean.evc_master_enable','on')
              and is_state('device_tracker.location','home')
              and is_state('binary_sensor.charge_cable','on') }}
+      # Booked before sending: if a command fails, the run ends here and the failure stays counted.
+      - action: input_number.set_value
+        target: { entity_id: input_number.evc_api_cost_today }
+        data:
+          value: "{{ (spent + (0.002 if decision == 'start' else 0.001) + (0 if awake else 0.02)) | round(3) }}"
+      - action: input_number.set_value
+        target: { entity_id: input_number.evc_failures }
+        data: { value: "{{ [failures + 1, 99] | min }}" }
+      - action: input_datetime.set_datetime
+        target: { entity_id: input_datetime.evc_last_attempt }
+        data: { timestamp: "{{ as_timestamp(now()) }}" }
       - if: "{{ decision in ['start','stop'] }}"
         then:
           - action: input_datetime.set_datetime
@@ -260,3 +329,31 @@ automation:
           - action: number.set_value
             target: { entity_id: number.charge_current }
             data: { value: "{{ decision | int }}" }
+      - action: input_number.set_value
+        target: { entity_id: input_number.evc_failures }
+        data: { value: 0 }
+
+  - id: evc_alert
+    alias: EV charge controller alert
+    description: Tells when commands keep failing or the daily command budget is used up.
+    mode: queued
+    triggers:
+      - trigger: numeric_state
+        entity_id: input_number.evc_failures
+        above: 2
+        id: failing
+      - trigger: numeric_state
+        entity_id: input_number.evc_api_cost_today
+        above: input_number.evc_api_budget_day
+        id: budget
+    actions:
+      - action: persistent_notification.create
+        data:
+          notification_id: "evc_{{ trigger.id }}"
+          title: EV charge control
+          message: >-
+            {% if trigger.id == 'failing' %}Three commands to the car have failed in a row. A charge in
+            progress continues at its last current, so load balancing is NOT working. Check the
+            Tesla app, and the usage and billing page at developer.tesla.com.
+            {% else %}The daily command budget is used up. Charging is not started or raised again
+            today. Lowering and stopping still work.{% endif %}
