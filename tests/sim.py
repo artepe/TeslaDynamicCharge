@@ -43,11 +43,11 @@ def is_number(v):
 
 class World:
     def __init__(self, house=5.0, car_a=16, charging=False, awake=True, home=True, soc=50, price=0.05,
-                 on=("master", "loadbalance"), fuse=25, margin=2, min_a=5, max_a=16, fail=()):
+                 on=("master", "loadbalance"), fuse=25, margin=2, min_a=5, max_a=16, fail=(), car_max=16, budget=0.15):
         self.t, self.s, self.house, self.fail = T0, {}, house, set(fail)
         self.draw = float(car_a) if charging else 0.0
         self.real_a, self.real_on, self.awake = float(car_a), charging, awake
-        self.meter_ok, self.commands, self.pending, self.over = True, [], [], 0
+        self.meter_ok, self.commands, self.pending, self.over, self.rejected = True, [], [], 0, 0
         self.pkg = yaml.safe_load(PKG.read_text())
         self.auto = self.pkg["automation"][0]
         self.env = Environment()
@@ -59,8 +59,11 @@ class World:
         self.set("input_datetime.evc_window_start", "22:00:00", timestamp=22 * 3600)
         self.set("input_datetime.evc_window_end", "07:00:00", timestamp=7 * 3600)
         self.set("input_datetime.evc_last_command", "x", timestamp=T0 - 9999)
+        self.set("input_datetime.evc_last_attempt", "x", timestamp=T0 - 9999)
+        for k, v in dict(api_budget_day=budget, api_cost_today=0, failures=0).items():
+            self.set(f"input_number.evc_{k}", str(v))
         self.set("sensor.nordpool", str(price))
-        self.set("number.charge_current", str(car_a))
+        self.set("number.charge_current", str(car_a), max=car_max)
         self.set("switch.charge", "on" if charging else "off")
         self.set("binary_sensor.charge_cable", "on")
         self.set("device_tracker.location", "home" if home else "not_home")
@@ -174,6 +177,12 @@ class World:
             self.set(target, "x", timestamp=float(self.render(a["data"]["timestamp"], v)))
             return
         value = self.render(a["data"]["value"], v) if "data" in a else None
+        if name == "input_number.set_value":
+            self.set(target, str(float(value)))
+            return
+        if name == "number.set_value" and value > self.s[target].attributes["max"]:
+            self.rejected += 1                           # Home Assistant refuses it, nothing is sent
+            raise CommandFailed(name)
         self.commands.append((int(self.t - T0), name.split(".")[1], value))
         self.advance(2 if self.awake else 20)
         if name in self.fail:
