@@ -28,15 +28,15 @@ turn it on.
         ┌──────────────────────┐        spot price (Nord Pool)
         │  Home Assistant       │◀───────────────────────────────
         │                       │
- phase  │  sensor.house_max_    │        ┌───────────────────────┐
- meter ─▶  phase_current        │  set   │  Tesla Fleet API      │
-(Shelly) │                      │  amps  │  (signed commands)    │
-        │  automation:          │───────▶│                       │───▶ 🚗
-        │  "EV charge controller"        │  number.charge_current │
-        └──────────────────────┘        └───────────────────────┘
+ phase  │  sensor.phase_a/b/c_  │        ┌────────────────────────┐
+ meter ─▶  current               │  set   │  Tesla Fleet API       │
+(Shelly)│                       │  amps  │  (signed commands)     │
+        │  automation:          │───────▶│                        │───▶ 🚗
+        │  EV charge controller │        │  number.charge_current │
+        └───────────────────────┘        └────────────────────────┘
 ```
 
-The controller runs every 20 s. The target charge current is computed
+The controller runs every 10 s. The target charge current is computed
 incrementally and is self-correcting, because the phase-current reading already
 includes the car's own draw:
 
@@ -45,10 +45,21 @@ target = charge_current_now + (fuse_limit − margin − max_phase_current)
          clamped to [min_amps, max_amps]
 ```
 
-It lowers current immediately when a phase approaches the fuse, and raises it
-only within a deadband so it does not oscillate. Commands are skipped while the
-car is asleep/offline (no wake spamming); a wake is attempted only when a
-charge session should actually start.
+- **Lowering** happens at once. Raising is limited to 2 A per minute.
+- **Starting** needs 5 minutes of room for the minimum current. The first current
+  is calculated without the car: `fuse_limit − margin − max_phase_current`.
+- **Pausing:** if even the minimum current does not fit for a minute, charging
+  stops. At or over the fuse limit it stops without that wait.
+- **Silent meter:** after 30 s the current drops to the minimum, after 3 minutes
+  charging stops. It does not restart on old data.
+- **Only at home:** nothing is sent unless the car's tracker says `home`, so
+  charging elsewhere is left alone. This needs the location scope.
+- **Few commands:** Tesla bills commands and wake-ups, and Home Assistant polls the
+  car only every 10 minutes. A start is tried at most every 5 minutes, or every 15
+  minutes when the car sleeps.
+
+While the master switch is on, charging you start by hand is also stopped when the
+price or time window does not allow it. Turn the master switch off to override.
 
 ---
 
@@ -76,16 +87,19 @@ charge session should actually start.
 5. Enable all scopes you need (vehicle data + vehicle commands).
 
 ### 2. Host your public key (FleetKey.net)
-1. Open <https://fleetkey.net>, which generates a key pair for you.
-2. Register your domain / paste the generated **public key**, then create it.
-   FleetKey serves it at `/.well-known/appconfig/com.tesla.3p.public-key.pem`.
+1. Open <https://fleetkey.net> and reserve a domain. Keep the page open for step 3.
+2. Paste the **public key that Home Assistant shows** during step 3. Home Assistant
+   creates the key pair itself (`config/tesla_fleet.key`), and a key from anywhere
+   else will not match. FleetKey serves the public key at
+   `/.well-known/appspecific/com.tesla.3p.public-key.pem`.
 3. In the Tesla Developer app, register that same domain.
 
 ### 3. Add the integration in Home Assistant
 1. **Settings → Devices & Services → Add Integration → Tesla Fleet.**
 2. When asked, add an **Application Credential** with your Client ID and Secret.
 3. Complete the Tesla OAuth login in the browser.
-4. Finish the domain registration step when prompted.
+4. Enter your domain, copy the public key that is shown to FleetKey, and finish
+   the registration.
 
 ### 4. Pair the virtual key
 Open the virtual-key link for your app on the phone that has the Tesla app
@@ -116,7 +130,7 @@ Set your limits, then flip on the modes you want:
 |--------|---------|-----------------|
 | `evc_fuse_limit_a` | Main fuse size per phase | your main fuse (e.g. 25 A) |
 | `evc_margin_a` | Headroom kept below the fuse | 2 A |
-| `evc_min_a` | Pause below this current | 5 A |
+| `evc_min_a` | Charging pauses if this does not fit | 5 A |
 | `evc_max_a` | Cap (respect the charger's own circuit!) | ≤ charging-circuit fuse |
 | `evc_spot_threshold_c` | Charge at/below this price | 10 c/kWh |
 | `evc_window_start/end` | Charging window | 22:00 → 07:00 |
@@ -125,14 +139,22 @@ Set your limits, then flip on the modes you want:
 > socket is on a 16 A circuit, set `evc_max_a` to ~15 A to stay off the limit of
 > *that* fuse; `evc_fuse_limit_a` protects the whole-house main fuse separately.
 
+> **Another controller on the same meter?** Charging fills the phase up to
+> `fuse_limit − margin`. If a heat pump controller, for example, only recovers below
+> 20 A, choose a margin that leaves the phase under that, or it stays limited for the
+> whole charge.
+
+**Test before you trust it:** turn on load balancing, start charging, switch on a
+large load and check that the current drops within about half a minute.
+
 ---
 
 ## Location logger
 
 [`packages/tesla_location_logger.yaml`](packages/tesla_location_logger.yaml)
 exposes the car's last known location, speed and odometer as a sensor and logs
-each location change to the Logbook. Home Assistant's recorder keeps the history,
-and a Map card shows the trail. Edit the `device_tracker` / sensor names at the
+each location change to the Logbook. The recorder keeps the history (10 days by
+default), and a Map card shows the trail. Edit the `device_tracker` / sensor names at the
 top of that file to match your vehicle.
 
 ---
@@ -143,7 +165,12 @@ top of that file to match your vehicle.
 packages/ev_load_mgmt.yaml          the three-mode charge controller
 packages/tesla_location_logger.yaml location logging + map helpers
 dashboards/ev_load_mgmt.yaml        Lovelace cards
+tests/                              simulated house and car, reference check
 ```
+
+Run the tests with `pip install jinja2 pyyaml` and
+`python -m unittest discover -s tests`. They run the real package file against a
+simulated house and car, which is not the same as a full Home Assistant.
 
 ## License
 

@@ -18,8 +18,12 @@ cards:
       - type: divider
       - entity: binary_sensor.ev_charging_allowed
         name: Charging allowed now
-      - entity: sensor.ev_target_charge_current
-        name: Target current
+      - entity: binary_sensor.ev_room_to_charge
+        name: Room for minimum current
+      - entity: binary_sensor.ev_over_limit
+        name: Over limit for a minute
+      - entity: input_datetime.evc_last_command
+        name: Last start/stop
 
   - type: entities
     title: Limits & tuning
@@ -55,4 +59,4 @@ cards:
   # Location (edit to your device_tracker)
   - type: map
     entities:
-      - device_tracker.tesla_location
+      - device_tracker.location

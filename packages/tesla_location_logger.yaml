@@ -2,11 +2,11 @@
 # Tesla location logger for Home Assistant.
 #
 # Exposes last known location / speed / odometer as a sensor, and writes every
-# location change to the Logbook. Home Assistant's recorder keeps the history;
-# add a Map card to see the trail.
+# location change to the Logbook. The recorder keeps the history for 10 days by
+# default. The coordinates are personal data: they also end up in your backups.
 #
 # >>> EDIT THESE to match your vehicle (from the Tesla Fleet integration):
-#   device_tracker.tesla_location   the car's location tracker
+#   device_tracker.location         the car's location tracker
 #   sensor.speed                     (optional) speed sensor
 #   sensor.odometer                  (optional) odometer sensor
 # =============================================================================
@@ -16,14 +16,13 @@ template:
       - name: Tesla last location
         unique_id: tesla_last_location
         state: >-
-          {{ states('device_tracker.tesla_location') }}
+          {{ states('device_tracker.location') }}
         attributes:
-          latitude: "{{ state_attr('device_tracker.tesla_location','latitude') }}"
-          longitude: "{{ state_attr('device_tracker.tesla_location','longitude') }}"
-          gps_accuracy: "{{ state_attr('device_tracker.tesla_location','gps_accuracy') }}"
+          latitude: "{{ state_attr('device_tracker.location','latitude') }}"
+          longitude: "{{ state_attr('device_tracker.location','longitude') }}"
+          gps_accuracy: "{{ state_attr('device_tracker.location','gps_accuracy') }}"
           speed: "{{ states('sensor.speed') }}"
           odometer: "{{ states('sensor.odometer') }}"
-          updated: "{{ now().isoformat() }}"
 
 automation:
   - id: tesla_location_logbook
@@ -33,7 +32,7 @@ automation:
     max: 20
     triggers:
       - trigger: state
-        entity_id: device_tracker.tesla_location
+        entity_id: device_tracker.location
     conditions:
       - condition: template
         value_template: >-
@@ -43,8 +42,8 @@ automation:
       - action: logbook.log
         data:
           name: Tesla location
-          entity_id: device_tracker.tesla_location
+          entity_id: device_tracker.location
           message: >-
             moved to {{ trigger.to_state.state }}
-            ({{ state_attr('device_tracker.tesla_location','latitude') }},
-             {{ state_attr('device_tracker.tesla_location','longitude') }})
+            ({{ state_attr('device_tracker.location','latitude') }},
+             {{ state_attr('device_tracker.location','longitude') }})
