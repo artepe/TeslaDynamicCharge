@@ -1,0 +1,221 @@
+"""Runs packages/ev_load_mgmt.yaml against a simulated house and car. Not a full Home Assistant."""
+import ast
+import datetime as dt
+import functools
+import pathlib
+from types import SimpleNamespace as NS
+
+import yaml
+from jinja2 import Environment
+
+PKG = pathlib.Path(__file__).parents[1] / "packages" / "ev_load_mgmt.yaml"
+PHASES = ["sensor.phase_a_current", "sensor.phase_b_current", "sensor.phase_c_current"]
+T0 = dt.datetime(2026, 1, 15, 23, 0).timestamp()
+
+
+class CommandFailed(Exception):
+    pass
+
+
+def slug(name):
+    out = "".join(c if c.isalnum() else "_" for c in name.lower())
+    while "__" in out:
+        out = out.replace("__", "_")
+    return out.strip("_")
+
+
+def number(v, default=None):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        if default is None:
+            raise
+        return default
+
+
+def is_number(v):
+    try:
+        float(v)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+class World:
+    def __init__(self, house=5.0, car_a=16, charging=False, awake=True, home=True, soc=50, price=0.05,
+                 on=("master", "loadbalance"), fuse=25, margin=2, min_a=5, max_a=16, fail=()):
+        self.t, self.s, self.house, self.fail = T0, {}, house, set(fail)
+        self.draw = float(car_a) if charging else 0.0
+        self.real_a, self.real_on, self.awake = float(car_a), charging, awake
+        self.meter_ok, self.commands, self.pending, self.over = True, [], [], 0
+        self.pkg = yaml.safe_load(PKG.read_text())
+        self.auto = self.pkg["automation"][0]
+        self.env = Environment()
+        self._jinja()
+        for k in ("master", "loadbalance", "spot", "window"):
+            self.set(f"input_boolean.evc_{k}_enable", "on" if k in on else "off")
+        for k, v in dict(fuse_limit_a=fuse, margin_a=margin, min_a=min_a, max_a=max_a, spot_threshold_c=10).items():
+            self.set(f"input_number.evc_{k}", str(float(v)))
+        self.set("input_datetime.evc_window_start", "22:00:00", timestamp=22 * 3600)
+        self.set("input_datetime.evc_window_end", "07:00:00", timestamp=7 * 3600)
+        self.set("input_datetime.evc_last_command", "x", timestamp=T0 - 9999)
+        self.set("sensor.nordpool", str(price))
+        self.set("number.charge_current", str(car_a))
+        self.set("switch.charge", "on" if charging else "off")
+        self.set("binary_sensor.charge_cable", "on")
+        self.set("device_tracker.location", "home" if home else "not_home")
+        self.set("sensor.battery_level", str(soc))
+        self.set("number.charge_limit", "80")
+        self.poll(force=True)
+        for s in self.s.values():
+            s.last_changed = T0 - 9999
+        self.meter()
+        self.delay = {}
+        self.templates(first=True)
+
+    # --- Home Assistant pieces
+    def set(self, e, state, **attrs):
+        old = self.s.get(e)
+        self.s[e] = NS(state=state, attributes={**(old.attributes if old else {}), **attrs}, last_reported=self.t,
+                       last_changed=self.t if not old or old.state != state else old.last_changed)
+
+    def _jinja(self):
+        w = self
+
+        class States:
+            def __call__(self, e):
+                return w.s[e].state if e in w.s else "unknown"
+
+            def __getitem__(self, e):
+                return w.s.get(e)
+
+        states = States()
+        def ts(x):
+            return x.timestamp() if hasattr(x, "timestamp") else float(x)
+        def rnd(v, n=0, method="common"):
+            v = float(v)
+            return float(v // 1) if method == "floor" else round(v, n)
+        self.env.globals.update(
+            states=states, is_state=lambda e, v: e in w.s and w.s[e].state == v,
+            state_attr=lambda e, a: w.s[e].attributes.get(a) if e in w.s else None,
+            now=lambda: dt.datetime.fromtimestamp(w.t), as_timestamp=ts, is_number=is_number,
+            today_at=lambda x: dt.datetime.fromtimestamp(w.t).replace(hour=int(x[:2]), minute=int(x[3:5]), second=0,
+                                                                     microsecond=0))
+        self.env.filters.update(float=number, int=lambda v, d=0: int(number(v, d)), round=rnd, states=states)
+        self.env.tests["is_number"] = is_number
+        self.compile = functools.lru_cache(None)(self.env.from_string)
+
+    def render(self, x, v=None):
+        if not isinstance(x, str) or ("{{" not in x and "{%" not in x):
+            return x
+        out = self.compile(x).render(**(v or {})).strip()
+        try:
+            return ast.literal_eval(out)
+        except (ValueError, SyntaxError):
+            return out
+
+    def templates(self, first=False):
+        for block in self.pkg["template"]:
+            for kind, items in block.items():
+                for i in items:
+                    e = f"{kind}.{slug(i['name'])}"
+                    if "availability" in i and self.render(i["availability"]) is not True:
+                        self.set(e, "unavailable")
+                        continue
+                    val = self.render(i["state"])
+                    if kind == "binary_sensor":
+                        d = i.get("delay_on")
+                        if val is True and d and not first:
+                            since = self.delay.setdefault(e, self.t)
+                            h, m, s = map(int, d.split(":"))
+                            val = self.t - since >= h * 3600 + m * 60 + s
+                        elif val is not True:
+                            self.delay.pop(e, None)
+                        elif first:
+                            self.delay[e] = self.t - 9999
+                        val = "on" if val is True else "off"
+                    self.set(e, str(val))
+
+    # --- car and house
+    def poll(self, force=False):
+        """Tesla Fleet polls every 10 minutes; a sleeping car keeps its old values."""
+        self.set("binary_sensor.status", "on" if self.awake else "off")
+        if self.awake or force:
+            self.set("sensor.charging", "charging" if self.real_on else "stopped")
+            self.set("switch.charge", "on" if self.real_on else "off")
+            self.set("number.charge_current", str(int(self.real_a)))
+
+    def total(self):
+        return self.house + self.draw
+
+    def meter(self):
+        if self.meter_ok:
+            for i, p in enumerate(PHASES):
+                self.set(p, f"{self.total() - i * 0.5:.2f}")
+
+    def advance(self, seconds):
+        for _ in range(int(seconds)):
+            self.t += 1
+            for p in [p for p in self.pending if p[0] <= self.t]:
+                self.pending.remove(p)
+                p[1]()
+            goal = self.real_a if self.real_on else 0.0
+            self.draw += max(-4, min(2, goal - self.draw))
+            self.over = self.over + 1 if self.total() > number(self.s["input_number.evc_fuse_limit_a"].state) else self.over
+            if int(self.t - T0) % 5 == 0:
+                self.meter()
+            if int(self.t - T0) % 600 == 0:
+                self.poll()
+            self.templates()
+
+    def call(self, a, v):
+        name, target = a["action"], a["target"]["entity_id"]
+        if name == "input_datetime.set_datetime":
+            self.set(target, "x", timestamp=float(self.render(a["data"]["timestamp"], v)))
+            return
+        value = self.render(a["data"]["value"], v) if "data" in a else None
+        self.commands.append((int(self.t - T0), name.split(".")[1], value))
+        self.advance(2 if self.awake else 20)
+        if name in self.fail:
+            raise CommandFailed(name)
+        self.awake = True
+        if name == "number.set_value":
+            assert isinstance(value, int) and 0 <= value <= 32, value
+            self.pending.append((self.t + 1, lambda: setattr(self, "real_a", float(value))))
+            self.set(target, str(value))
+        else:
+            on = name == "switch.turn_on"
+            self.pending.append((self.t + 1, lambda: setattr(self, "real_on", on)))
+            self.set(target, "on" if on else "off")
+
+    def sequence(self, steps, v):
+        for a in steps:
+            if "condition" in a:
+                if self.render(a["value_template"], v) is not True:
+                    return False
+            elif "if" in a:
+                if self.render(a["if"], v) is True and not self.sequence(a["then"], v):
+                    return False
+            elif "choose" in a:
+                for c in a["choose"]:
+                    if self.render(c["conditions"], v) is True:
+                        self.sequence(c["sequence"], v)
+                        break
+                else:
+                    self.sequence(a.get("default", []), v)
+            else:
+                self.call(a, v)
+        return True
+
+    def run(self, seconds):
+        end = self.t + seconds
+        while self.t < end:
+            self.advance(10 - int(self.t - T0) % 10)
+            v = {}
+            for k, x in self.auto["variables"].items():
+                v[k] = self.render(x, v)
+            try:
+                self.sequence(self.auto["actions"], v)
+            except CommandFailed:
+                pass
+        return self
