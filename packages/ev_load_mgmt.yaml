@@ -44,6 +44,13 @@ input_boolean:
   evc_keep_charging:
     name: EV never pause for load
     icon: mdi:battery-charging
+  # The next two are written by the automations below.
+  evc_manual_stop:
+    name: EV stopped by hand
+    icon: mdi:hand-back-left
+  evc_own_stop:
+    name: EV stopped by the controller
+    icon: mdi:robot
 
 input_number:
   evc_fuse_limit_a:
@@ -122,6 +129,11 @@ input_datetime:
   # Written by the controller: time of the last command of any kind, failed ones included.
   evc_last_attempt:
     name: EV last command attempt
+    has_date: true
+    has_time: true
+  # Written by the controller: when the current was last lowered because the meter was silent.
+  evc_meter_silent:
+    name: EV meter last silent
     has_date: true
     has_time: true
 
@@ -250,7 +262,7 @@ automation:
           {% set ns.age = [ns.age, a] | max %}
         {% endfor %}
         {{ ns.age }}
-      fresh: "{{ meter_age < 30 }}"
+      fresh: "{{ meter_age < 60 }}"
       # While charging, house already includes the car. Before a start it does not.
       fits: "{{ ((now_a if charging else 0) + limit - house) | round(0, 'floor') }}"
       since_command: >-
@@ -258,6 +270,15 @@ automation:
       since_amps: >-
         {{ as_timestamp(now()) - as_timestamp(states['number.charge_current'].last_changed)
            if states['number.charge_current'] is not none else 0 }}
+      # The meter has reported since the current last changed. Without this the same overload
+      # would be cut twice.
+      settled: "{{ since_amps >= 15 and meter_age <= since_amps - 8 }}"
+      # A meter that keeps going silent would otherwise swing the current up and down.
+      steady: >-
+        {{ as_timestamp(now()) - state_attr('input_datetime.evc_meter_silent','timestamp') | float(0) >= 900 }}
+      since_off: >-
+        {{ as_timestamp(now()) - as_timestamp(states['switch.charge'].last_changed)
+           if states['switch.charge'] is not none else 0 }}
       since_attempt: >-
         {{ as_timestamp(now()) - state_attr('input_datetime.evc_last_attempt','timestamp') | float(0) }}
       failures: "{{ states('input_number.evc_failures') | int(0) }}"
@@ -276,17 +297,18 @@ automation:
           {% elif meter_age >= 180 and not keep %}{{ 'stop' if since_command >= 30 else 'none' }}
           {% elif not fresh %}{{ min_a if now_a > min_a else 'none' }}
           {% elif fits < min_a %}
-            {% if now_a > min_a %}{{ min_a }}
-            {% elif not keep and since_amps >= 15 and since_command >= 30
+            {% if now_a > min_a %}{{ min_a if settled else 'none' }}
+            {% elif not keep and settled and since_command >= 30
                     and (house >= fuse or is_state('binary_sensor.ev_over_limit','on')) %}stop
             {% else %}none{% endif %}
           {% elif now_a > max_a %}{{ max_a }}
           {% elif now_a < min_a %}{{ min_a }}
-          {% elif fits < now_a %}{{ [fits - 1, min_a] | max if since_amps >= 15 else 'none' }}
-          {% elif fits >= now_a + 3 and now_a < max_a
+          {% elif fits < now_a %}{{ [fits - 1, min_a] | max if settled else 'none' }}
+          {% elif fits >= now_a + 3 and now_a < max_a and settled and steady
                   and is_state('binary_sensor.ev_room_to_raise','on') %}{{ [fits - 1, max_a] | min }}
           {% else %}none{% endif %}
-        {% elif allowed and startable and needs_charge
+        {% elif allowed and startable and needs_charge and since_off >= 15
+                and not is_state('input_boolean.evc_manual_stop','on')
                 and since_command >= (300 if awake else 900)
                 and (not lb_on or (fresh and (keep or fits >= min_a)
                                    and is_state('binary_sensor.ev_room_to_charge','on'))) %}start
@@ -319,9 +341,16 @@ automation:
           - action: input_datetime.set_datetime
             target: { entity_id: input_datetime.evc_last_command }
             data: { timestamp: "{{ as_timestamp(now()) }}" }
+      - if: "{{ charging and lb_on and not fresh }}"
+        then:
+          - action: input_datetime.set_datetime
+            target: { entity_id: input_datetime.evc_meter_silent }
+            data: { timestamp: "{{ as_timestamp(now()) }}" }
       - choose:
           - conditions: "{{ decision == 'stop' }}"
             sequence:
+              - action: input_boolean.turn_on
+                target: { entity_id: input_boolean.evc_own_stop }
               - action: switch.turn_off
                 target: { entity_id: switch.charge }
           # The current is set first. If that fails, the run ends and charging does not start.
@@ -331,6 +360,8 @@ automation:
               - action: number.set_value
                 target: { entity_id: number.charge_current }
                 data: { value: "{{ [[fits, min_a] | max, max_a] | min | int if lb_on else max_a | int }}" }
+              - action: input_boolean.turn_off
+                target: { entity_id: input_boolean.evc_own_stop }
               - action: switch.turn_on
                 target: { entity_id: switch.charge }
         default:
@@ -344,6 +375,7 @@ automation:
   # After a failed poll the Tesla entities stay unavailable until the next poll, up to 10
   # minutes, and nothing can be controlled. Ask again every minute for the first hour.
   # The hour limits the cost if Tesla keeps answering with billable errors.
+  # It also asks 45 s after a start, to see whether the car really charges.
   - id: evc_refresh
     alias: EV refresh after outage
     description: Fetches the car's data every minute while it is unavailable and the master switch is on.
@@ -352,15 +384,82 @@ automation:
     triggers:
       - trigger: time_pattern
         minutes: "/1"
+        id: outage
+      - trigger: state
+        entity_id: switch.charge
+        from: "off"
+        to: "on"
+        for: "00:00:45"
+        id: started
     conditions:
       - condition: template
         value_template: >-
           {{ is_state('input_boolean.evc_master_enable','on')
-             and is_state('switch.charge','unavailable')
-             and as_timestamp(now()) - as_timestamp(states['switch.charge'].last_changed) < 3600 }}
+             and (states('sensor.charging') not in ['charging','starting'] if trigger.id == 'started'
+                  else is_state('switch.charge','unavailable')
+                       and as_timestamp(now()) - as_timestamp(states['switch.charge'].last_changed) < 3600) }}
     actions:
       - action: homeassistant.update_entity
         data: { entity_id: switch.charge }
+
+  # A charge stopped in the Tesla app, in the car or with switch.charge is not started again
+  # until it is started by hand, the cable is unplugged, or the master switch is turned on again.
+  - id: evc_manual_stop
+    alias: EV manual stop
+    description: Remembers that charging was stopped by hand, so that the controller does not restart it.
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: sensor.charging
+        from: ["charging", "starting"]
+        to: "stopped"
+        id: stopped
+      # Stopped in Home Assistant: sensor.charging follows only at the next poll.
+      - trigger: state
+        entity_id: switch.charge
+        from: "on"
+        to: "off"
+        for: "00:00:05"
+        id: stopped_here
+      - trigger: state
+        entity_id: sensor.charging
+        to: ["charging", "starting"]
+        id: clear
+      - trigger: state
+        entity_id: binary_sensor.charge_cable
+        from: "on"
+        to: "off"
+        id: clear
+      - trigger: state
+        entity_id: input_boolean.evc_master_enable
+        from: "off"
+        to: "on"
+        id: clear
+    actions:
+      - choose:
+          - conditions: "{{ trigger.id == 'clear' }}"
+            sequence:
+              - action: input_boolean.turn_off
+                target: { entity_id: input_boolean.evc_manual_stop }
+              - action: persistent_notification.dismiss
+                data: { notification_id: evc_manual }
+          - conditions: >-
+              {{ is_state('input_boolean.evc_master_enable','on')
+                 and is_state('input_boolean.evc_own_stop','off')
+                 and is_state('input_boolean.evc_manual_stop','off')
+                 and is_state('binary_sensor.charge_cable','on')
+                 and is_state('device_tracker.location','home')
+                 and (trigger.id == 'stopped' or states('sensor.charging') in ['charging','starting']) }}
+            sequence:
+              - action: input_boolean.turn_on
+                target: { entity_id: input_boolean.evc_manual_stop }
+              - action: persistent_notification.create
+                data:
+                  notification_id: evc_manual
+                  title: EV charge control
+                  message: >-
+                    Charging was stopped outside the controller, for example in the Tesla app. It is not
+                    started again until you start it, unplug the cable, or turn the master switch off and on.
 
   - id: evc_alert
     alias: EV charge controller alert

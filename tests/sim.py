@@ -53,6 +53,8 @@ class World:
         self.pkg = yaml.safe_load(PKG.read_text())
         self.auto = self.pkg["automation"][0]
         self.refresh = next(a for a in self.pkg["automation"] if a["id"] == "evc_refresh")
+        self.events, self.waiting, self.notes = [], [], []
+        self.state_autos = [a for a in self.pkg["automation"] if any(t["trigger"] == "state" for t in a["triggers"])]
         self.online, self.saved, self.refreshes = True, {}, 0
         self.env = Environment()
         self._jinja()
@@ -64,6 +66,9 @@ class World:
         self.set("input_datetime.evc_window_start", "22:00:00", timestamp=22 * 3600)
         self.set("input_datetime.evc_window_end", "07:00:00", timestamp=7 * 3600)
         self.set("input_datetime.evc_last_command", "x", timestamp=T0 - 9999)
+        self.set("input_datetime.evc_meter_silent", "x", timestamp=T0 - 9999)
+        for k in ("manual_stop", "own_stop"):
+            self.set(f"input_boolean.evc_{k}", "off")
         self.set("input_datetime.evc_last_attempt", "x", timestamp=T0 - 9999)
         for k, v in dict(api_budget_day=budget, api_cost_today=0, failures=0).items():
             self.set(f"input_number.evc_{k}", str(v))
@@ -84,6 +89,8 @@ class World:
     # --- Home Assistant pieces
     def set(self, e, state, **attrs):
         old = self.s.get(e)
+        if old and old.state != state and hasattr(self, "events"):
+            self.events.append((e, old.state, state))
         self.s[e] = NS(state=state, attributes={**(old.attributes if old else {}), **attrs}, last_reported=self.t,
                        last_changed=self.t if not old or old.state != state else old.last_changed)
 
@@ -162,6 +169,12 @@ class World:
             self.set("switch.charge", "on" if self.real_on else "off")
             self.set("number.charge_current", str(int(self.real_a)))
 
+    def app(self, on):
+        """The user starts or stops charging in the Tesla app; the wall connector sync tells at once."""
+        self.real_on = on
+        self.poll()
+        self.templates()
+
     def total(self):
         return self.house + self.draw
 
@@ -184,13 +197,44 @@ class World:
             if int(self.t - T0) % 600 == 0:
                 self.poll()
             self.templates()
-            if int(self.t - T0) % 60 == 0 and self.render(self.refresh["conditions"][0]["value_template"]) is True:
-                self.refreshes += 1
-                self.poll()
-                self.templates()
+            if int(self.t - T0) % 60 == 0:
+                self.fire(self.refresh, "outage")
+            self.state_triggers()
+
+    def fire(self, auto, trigger_id):
+        v = {"trigger": NS(id=trigger_id)}
+        if all(self.render(c["value_template"], v) is True for c in auto.get("conditions", [])):
+            self.sequence(auto["actions"], v)
+
+    def state_triggers(self):
+        """Runs the automations that listen to state changes, including "for"."""
+        hit = lambda want, got: want is None or got == want or (isinstance(want, list) and got in want)
+        events, self.events = self.events, []
+        for e, old, new in events:
+            for a in self.state_autos:
+                for t in a["triggers"]:
+                    if t["trigger"] == "state" and t["entity_id"] == e and hit(t.get("from"), old) and hit(t.get("to"), new):
+                        h, m, s = map(int, t.get("for", "0:0:0").split(":"))
+                        self.waiting.append((self.t + h * 3600 + m * 60 + s, e, new, self.s[e].last_changed, a, t["id"]))
+        for w in [w for w in self.waiting if w[0] <= self.t]:
+            self.waiting.remove(w)
+            if self.s[w[1]].state == w[2] and self.s[w[1]].last_changed == w[3]:
+                self.fire(w[4], w[5])
 
     def call(self, a, v):
-        name, target = a["action"], a["target"]["entity_id"]
+        name = a["action"]
+        if name.startswith("persistent_notification"):
+            self.notes.append((name.split(".")[1], a["data"]["notification_id"]))
+            return
+        if name == "homeassistant.update_entity":
+            self.refreshes += 1
+            self.poll()
+            self.templates()
+            return
+        target = a["target"]["entity_id"]
+        if name.startswith("input_boolean."):
+            self.set(target, "on" if name.endswith("on") else "off")
+            return
         if name == "input_datetime.set_datetime":
             self.set(target, "x", timestamp=float(self.render(a["data"]["timestamp"], v)))
             return
