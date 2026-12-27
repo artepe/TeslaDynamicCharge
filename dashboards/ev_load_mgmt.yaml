@@ -24,6 +24,8 @@ cards:
         name: Room for minimum current
       - entity: binary_sensor.ev_over_limit
         name: Over limit for a minute
+      - entity: input_boolean.evc_manual_stop
+        name: Stopped by hand (no automatic restart)
       - entity: input_datetime.evc_last_command
         name: Last start/stop
       - entity: input_number.evc_api_cost_today

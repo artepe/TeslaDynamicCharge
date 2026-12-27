@@ -6,7 +6,7 @@ import unittest
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from sim import PKG, TESLA, World, slug  # noqa: E402
+from sim import PKG, T0, TESLA, World, slug  # noqa: E402
 
 ROOT = PKG.parents[1]
 EXTERNAL = {
@@ -15,7 +15,7 @@ EXTERNAL = {
     "binary_sensor.charge_cable", "binary_sensor.status", "device_tracker.location", "sensor.speed", "sensor.odometer",
     "binary_sensor.tesla_wall_connector_contactor_closed",
 }
-SERVICES = {"input_datetime.set_datetime", "input_number.set_value",
+SERVICES = {"input_boolean.turn_on", "input_boolean.turn_off", "input_datetime.set_datetime", "input_number.set_value",
             "number.set_value", "switch.turn_on", "switch.turn_off"}
 
 
@@ -128,6 +128,87 @@ class NeverPause(unittest.TestCase):
 class Lowering(unittest.TestCase):
     def test_lowers_only_as_much_as_needed(self):
         w = World(house=10, car_a=15, charging=True).run(120)      # 25 A, limit 23 A
+        self.assertEqual([c[1:] for c in w.commands], [("set_value", 12)])
+
+
+class ManualStop(unittest.TestCase):
+    def test_stop_in_the_app_is_respected_until_started_again(self):
+        w = World(house=5, car_a=16, charging=True).run(1200)
+        w.app(False)
+        w.run(4 * 3600)
+        self.assertEqual(w.commands, [])
+        self.assertIn(("create", "evc_manual"), w.notes)
+        w.app(True)
+        w.run(60)
+        self.assertEqual(w.s["input_boolean.evc_manual_stop"].state, "off")
+        w.house = 15
+        w.run(60)
+        self.assertTrue(w.commands)                      # balancing works again
+
+    def test_stop_in_home_assistant_is_respected(self):
+        w = World(house=5, car_a=16, charging=True).run(1200)
+        w.real_on = False
+        w.set("switch.charge", "off")
+        self.assertEqual(w.run(3600).commands, [])
+
+    def test_unplugging_or_master_switch_allows_a_new_start(self):
+        for e, states in (("binary_sensor.charge_cable", ("off", "on")), ("input_boolean.evc_master_enable", ("off", "on"))):
+            w = World(house=5, car_a=16, charging=True).run(1200)
+            w.app(False)
+            w.run(600)
+            for state in states:
+                w.set(e, state)
+                w.run(30)
+            w.run(600)
+            self.assertTrue(w.real_on, e)
+
+    def test_own_stop_is_not_taken_for_a_manual_one(self):
+        w = World(house=5, car_a=16, charging=True, price=0.30, on=("master", "loadbalance", "spot")).run(1300)
+        self.assertFalse(w.real_on)
+        self.assertEqual(w.s["input_boolean.evc_manual_stop"].state, "off")
+        w.set("sensor.nordpool", "0.05")
+        self.assertTrue(w.run(120).real_on)
+
+    def test_stop_soon_after_an_automatic_start_is_respected(self):
+        w = World(house=5).run(120)
+        self.assertTrue(w.real_on)
+        n = len(w.commands)
+        w.app(False)
+        self.assertEqual(len(w.run(3600).commands), n)
+
+    def test_failed_start_is_tried_again(self):
+        w = World(house=5)
+        w.run(20)
+        w.real_on, w.pending = False, []                 # the car accepted the start but did nothing
+        w.run(900)
+        self.assertTrue(w.real_on)
+
+    def test_full_battery_is_not_a_manual_stop(self):
+        w = World(house=5, car_a=16, charging=True).run(1200)
+        w.real_on = False
+        w.set("switch.charge", "off")
+        w.set("sensor.charging", "complete")
+        w.run(60)
+        self.assertEqual(w.s["input_boolean.evc_manual_stop"].state, "off")
+
+
+class SlowMeter(unittest.TestCase):
+    def world(self, every, **kw):
+        class Slow(World):
+            def meter(self):
+                if int(self.t - T0) % every == 0 or not hasattr(self, "delay"):
+                    super().meter()
+        return Slow(**kw)
+
+    def test_no_swinging_with_a_slow_meter(self):
+        self.assertEqual(self.world(40, house=5, car_a=16, charging=True).run(3600).commands, [])
+        w = self.world(120, house=5, car_a=16, charging=True).run(3600)
+        self.assertLessEqual(len(w.commands), 10)
+
+    def test_same_overload_is_cut_only_once(self):
+        w = self.world(40, house=5, car_a=16, charging=True).run(120)
+        w.house = 10                                     # 26 A, limit 23 A
+        w.run(300)
         self.assertEqual([c[1:] for c in w.commands], [("set_value", 12)])
 
 

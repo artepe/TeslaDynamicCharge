@@ -65,8 +65,12 @@ target = charge_current_now + (fuse_limit − margin − max_phase_current)
   the current to the minimum and never stops the charge. Something else in the house has
   to yield, or the fuse stays overloaded. A notification comes after two minutes over the
   limit. Price and time window still stop the charge.
-- **Silent meter:** after 30 s the current drops to the minimum, after 3 minutes
-  charging stops. It does not restart on old data.
+- **Silent meter:** after a minute the current drops to the minimum, after 3 minutes
+  charging stops. It does not restart on old data, and the current is raised again only
+  15 minutes after the meter was last silent.
+- **Stopped by hand:** a charge you stop in the Tesla app, in the car or in Home Assistant
+  is not started again until you start it, unplug the cable, or turn the master switch off
+  and on. A notification tells about it.
 - **Only at home:** nothing is sent unless the car's tracker says `home`, so
   charging elsewhere is left alone. This needs the location scope.
 - **Few commands:** Home Assistant polls the car only every 10 minutes. A start is
@@ -130,7 +134,7 @@ models, other meters, single-phase homes, and the wall connector sync.
 - Everything goes through Tesla's cloud. Without internet nothing can be controlled.
 - If Home Assistant restarts while the car sleeps, the car's data is unknown and charging
   is not started until the car wakes up, for example when you open the Tesla app.
-- A charge started in the Tesla app can go unnoticed for 10 minutes without the optional
+- A charge started or stopped in the Tesla app can go unnoticed for 10 minutes without the optional
   wall connector sync.
 - With solar panels or a battery, many meters show exported current as a positive number.
   The controller then sees load that is not there and lowers the current for no reason.
@@ -146,8 +150,9 @@ models, other meters, single-phase homes, and the wall connector sync.
 - A **virtual key** paired to the vehicle (required for command signing on
   Model 3 / Y / newer S / X).
 - A whole-house energy meter exposing **per-phase current** (e.g. Shelly Pro
-  3EM) — only needed for the load-balancing mode. It must report at least every 20
-  seconds, or the current drops to the minimum. In a single-phase home, use the same
+  3EM) — only needed for the load-balancing mode. It should report at least every
+  10 seconds. A slower meter reacts slower, and one slower than a minute keeps the
+  current low. In a single-phase home, use the same
   sensor for all three phases.
 - A **spot-price** sensor in EUR/kWh (e.g. the Nord Pool integration) — only
   needed for the spot-price mode.
