@@ -60,6 +60,9 @@ target = charge_current_now + (fuse_limit − margin − max_phase_current)
   tried at most every 5 minutes, or every 15 minutes when the car sleeps.
 - **Failed commands** are repeated after 20 s, 1, 2 and 5 minutes, then every 15 minutes.
   After three failures in a row Home Assistant shows a notification.
+- **Internet outage:** nothing can be lowered or stopped while the connection is down.
+  With the master switch on, the car's data is fetched again every minute for the first
+  hour, so control returns about a minute after the connection does.
 - **Daily budget:** when `evc_api_budget_day` is used up, nothing is started or raised
   until midnight. Lowering and stopping always work.
 
@@ -170,6 +173,9 @@ Set your limits, then flip on the modes you want:
 > `fuse_limit − margin`. If a heat pump controller, for example, only recovers below
 > 20 A, choose a margin that leaves the phase under that, or it stays limited for the
 > whole charge.
+
+> **Choose `evc_max_a` for an outage too.** The car keeps its last current while the
+> connection is down, so a lower maximum leaves more room for the house.
 
 **Test before you trust it:** turn on load balancing, start charging, switch on a
 large load and check that the current drops within about half a minute.

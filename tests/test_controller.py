@@ -14,7 +14,8 @@ EXTERNAL = {
     "number.charge_current", "number.charge_limit", "switch.charge", "sensor.charging", "sensor.battery_level",
     "binary_sensor.charge_cable", "binary_sensor.status", "device_tracker.location", "sensor.speed", "sensor.odometer",
 }
-SERVICES = {"input_datetime.set_datetime", "input_number.set_value", "number.set_value", "switch.turn_on", "switch.turn_off"}
+SERVICES = {"input_datetime.set_datetime", "input_number.set_value",
+            "number.set_value", "switch.turn_on", "switch.turn_off"}
 
 
 class References(unittest.TestCase):
@@ -89,6 +90,33 @@ class Balancing(unittest.TestCase):
         self.assertFalse(w.real_on)
         w.run(1200)
         self.assertEqual(len(w.commands), 2)             # no restart on old data
+
+
+class Outage(unittest.TestCase):
+    def outage(self, seconds, **kw):
+        """Internet fails just before a poll while the car charges at 15 A, then the house load rises."""
+        w = World(house=5, car_a=15, charging=True, margin=5, max_a=15, **kw).run(590)
+        w.online = False
+        w.run(20)
+        w.house = 14
+        w.run(seconds)
+        w.online, w.over = True, 0
+        return w
+
+    def test_current_is_cut_soon_after_the_connection_returns(self):
+        w = self.outage(120)
+        self.assertEqual(w.s["switch.charge"].state, "unavailable")
+        w.run(120)
+        self.assertLessEqual(w.total(), 20)
+        self.assertLessEqual(w.over, 90)                 # was up to 10 minutes
+        self.assertTrue(w.real_on)
+
+    def test_no_refresh_when_data_is_there_or_master_is_off(self):
+        self.assertEqual(World(house=7, charging=True).run(900).refreshes, 0)
+        self.assertEqual(self.outage(900, on=("loadbalance",)).refreshes, 0)
+
+    def test_refresh_stops_after_an_hour(self):
+        self.assertLessEqual(self.outage(3 * 3600).refreshes, 60)
 
 
 class Gates(unittest.TestCase):
