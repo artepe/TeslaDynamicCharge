@@ -39,6 +39,11 @@ input_boolean:
   evc_window_enable:
     name: EV time window
     icon: mdi:clock-outline
+  # On: load balancing never stops a charge, it only lowers the current to the minimum.
+  # The fuse can then stay overloaded if the rest of the house does not yield.
+  evc_keep_charging:
+    name: EV never pause for load
+    icon: mdi:battery-charging
 
 input_number:
   evc_fuse_limit_a:
@@ -168,6 +173,7 @@ template:
                   or is_state('binary_sensor.ev_time_window_active','on')) }}
 
       # Enough room for the minimum current (+1 A) for 5 minutes. Gates every start.
+      # With "never pause" the minimum may use the margin, but not go over the fuse.
       - name: EV room to charge
         unique_id: evc_room
         delay_on: "00:05:00"
@@ -175,12 +181,13 @@ template:
           {{ states('sensor.ev_house_max_phase_current') | float(999)
              + states('input_number.evc_min_a') | float(5) + 1
              <= states('input_number.evc_fuse_limit_a') | float(0)
-                - states('input_number.evc_margin_a') | float(2) }}
+                - (0 if is_state('input_boolean.evc_keep_charging','on')
+                   else states('input_number.evc_margin_a') | float(2)) }}
 
-      # Room for at least 3 A more for 5 minutes while charging. Gates every raise.
+      # Room for at least 3 A more for 2 minutes while charging. Gates every raise.
       - name: EV room to raise
         unique_id: evc_room_raise
-        delay_on: "00:05:00"
+        delay_on: "00:02:00"
         state: >-
           {{ is_state('switch.charge','on')
              and states('sensor.ev_house_max_phase_current') | float(999) + 3
@@ -205,8 +212,8 @@ automation:
     alias: EV charge controller
     description: >-
       Load balancing, spot-price and time-window control of Tesla charging over the
-      Fleet API. Lowers current at once, raises it after 5 minutes of room, pauses when
-      even the minimum does not fit, and fails safe when the meter goes silent. Failed
+      Fleet API. Lowers current at once, raises it after 2 minutes of room, pauses when
+      even the minimum does not fit (unless "never pause" is on), and fails safe when the meter goes silent. Failed
       commands are retried less and less often, and a daily budget stops starts and raises.
     mode: single
     max_exceeded: silent
@@ -222,6 +229,7 @@ automation:
       needs_charge: >-
         {{ states('sensor.battery_level') | float(100) < states('number.charge_limit') | float(0) - 1 }}
       awake: "{{ is_state('binary_sensor.status','on') }}"
+      keep: "{{ is_state('input_boolean.evc_keep_charging','on') }}"
       lb_on: "{{ is_state('input_boolean.evc_loadbalance_enable','on') }}"
       now_a: "{{ states('number.charge_current') | float(0) }}"
       # The car or cable may allow less than evc_max_a. A higher value would be rejected.
@@ -265,11 +273,11 @@ automation:
         {% if charging %}
           {% if not allowed %}{{ 'stop' if since_command >= 30 else 'none' }}
           {% elif not lb_on %}{{ max_a if now_a != max_a else 'none' }}
-          {% elif meter_age >= 180 %}{{ 'stop' if since_command >= 30 else 'none' }}
+          {% elif meter_age >= 180 and not keep %}{{ 'stop' if since_command >= 30 else 'none' }}
           {% elif not fresh %}{{ min_a if now_a > min_a else 'none' }}
-          {% elif house >= fuse or fits < min_a %}
+          {% elif fits < min_a %}
             {% if now_a > min_a %}{{ min_a }}
-            {% elif since_amps >= 15 and since_command >= 30
+            {% elif not keep and since_amps >= 15 and since_command >= 30
                     and (house >= fuse or is_state('binary_sensor.ev_over_limit','on')) %}stop
             {% else %}none{% endif %}
           {% elif now_a > max_a %}{{ max_a }}
@@ -280,7 +288,7 @@ automation:
           {% else %}none{% endif %}
         {% elif allowed and startable and needs_charge
                 and since_command >= (300 if awake else 900)
-                and (not lb_on or (fresh and fits >= min_a
+                and (not lb_on or (fresh and (keep or fits >= min_a)
                                    and is_state('binary_sensor.ev_room_to_charge','on'))) %}start
         {% else %}none{% endif %}
       # Lowering and stopping are never blocked by the budget, only by the retry wait.
@@ -322,7 +330,7 @@ automation:
             sequence:
               - action: number.set_value
                 target: { entity_id: number.charge_current }
-                data: { value: "{{ [fits, max_a] | min | int if lb_on else max_a | int }}" }
+                data: { value: "{{ [[fits, min_a] | max, max_a] | min | int if lb_on else max_a | int }}" }
               - action: switch.turn_on
                 target: { entity_id: switch.charge }
         default:
@@ -367,6 +375,14 @@ automation:
         entity_id: input_number.evc_api_cost_today
         above: input_number.evc_api_budget_day
         id: budget
+      - trigger: numeric_state
+        entity_id: sensor.ev_house_max_phase_current
+        above: input_number.evc_fuse_limit_a
+        for: "00:02:00"
+        id: overload
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.id != 'overload' or is_state('switch.charge','on') }}"
     actions:
       - action: persistent_notification.create
         data:
@@ -376,5 +392,7 @@ automation:
             {% if trigger.id == 'failing' %}Three commands to the car have failed in a row. A charge in
             progress continues at its last current, so load balancing is NOT working. Check the
             Tesla app, and the usage and billing page at developer.tesla.com.
+            {% elif trigger.id == 'overload' %}A phase has been over the main fuse limit for two minutes while
+            the car is charging. Switch off other loads or stop the charge.
             {% else %}The daily command budget is used up. Charging is not started or raised again
             today. Lowering and stopping still work.{% endif %}
