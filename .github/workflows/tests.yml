@@ -15,3 +15,25 @@ jobs:
           python-version: "3.13"
       - run: pip install jinja2 pyyaml
       - run: python -m unittest discover -s tests -v
+
+  # Loads the packages with a real Home Assistant.
+  home-assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the packages
+        run: |
+          check() {
+            docker run --rm -v "$1:/config" ghcr.io/home-assistant/home-assistant:stable \
+              python -m homeassistant --script check_config -c /config 2>&1 | tee "$1.log"
+            ! grep -qiE "error|invalid|failed|unsupported" "$1.log"
+          }
+          for d in good broken; do
+            mkdir -p "$RUNNER_TEMP/$d"
+            cp -r packages "$RUNNER_TEMP/$d/"
+            printf 'homeassistant:\n  packages: !include_dir_named packages\n' > "$RUNNER_TEMP/$d/configuration.yaml"
+          done
+          check "$RUNNER_TEMP/good"
+          # The check itself must notice a mistake.
+          sed -i 's/trigger: time_pattern/trigger: no_such_trigger/' "$RUNNER_TEMP/broken/packages/ev_load_mgmt.yaml"
+          if check "$RUNNER_TEMP/broken"; then echo "a broken package was not noticed"; exit 1; fi

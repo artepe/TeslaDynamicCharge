@@ -6,7 +6,7 @@ import unittest
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from sim import PKG, World, slug  # noqa: E402
+from sim import PKG, TESLA, World, slug  # noqa: E402
 
 ROOT = PKG.parents[1]
 EXTERNAL = {
@@ -165,6 +165,13 @@ class Gates(unittest.TestCase):
     def test_away_from_home_sends_nothing(self):
         w = World(home=False, charging=True, price=1.0, on=("master", "loadbalance", "spot"), house=30)
         self.assertEqual(w.run(600).commands, [])
+
+    def test_unknown_car_after_a_restart_sends_nothing(self):
+        w = World()
+        for e in TESLA:
+            w.set(e, "unknown")
+        w.poll = lambda force=False: None
+        self.assertEqual(w.run(900).commands, [])
 
     def test_expensive_price_stops_once(self):
         w = World(charging=True, price=0.30, on=("master", "loadbalance", "spot")).run(900)

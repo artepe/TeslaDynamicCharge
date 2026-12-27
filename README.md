@@ -1,5 +1,14 @@
 # Wireless EV Charging Load Management for Home Assistant (Tesla Fleet)
 
+> 🧪 **Beta.** Tested with one car in one house so far (see [Status](#status)). Stay near
+> the car for the first charges, and please [report problems](https://github.com/artepe/TeslaDynamicCharge/issues).
+
+> 💶 **This software is free, the Tesla API is not always.** Tesla gives every developer
+> account a credit of 10 USD a month. If your use goes over it and you have added a payment
+> method, **Tesla bills you**. The bill comes from Tesla, never from the author of this
+> project, who receives nothing. You use your own Tesla developer account and are
+> responsible for its costs. See [What it costs](#what-it-costs).
+
 Control a Tesla's charging **entirely wirelessly** from Home Assistant — no
 wallbox, no RS485, no CT clamp on the car cable. It uses the official
 [Tesla Fleet](https://www.home-assistant.io/integrations/tesla_fleet/)
@@ -85,26 +94,61 @@ command 0.001 and wake-up 0.02 USD.
 |-----|-------------------|
 | Polling, car awake 11 h a day | 4 USD |
 | Polling, car always awake (Sentry Mode) | 9 USD |
-| This controller, charging every night | 1.5 USD, never more than about 31 × `evc_api_budget_day` |
+| This controller, charging every night | 2 USD, never more than about 31 × `evc_api_budget_day` |
 
 The budget covers only this controller's commands and is an estimate. Polling by Home
 Assistant is not included. Check the real usage on the Tesla developer dashboard.
 
-> ⚠️ **If the credit runs out** and no payment method is set, Tesla closes the API until
-> the next month. A charge in progress then continues at its last current, and nothing
-> here can lower or stop it.
+**When the 10 USD credit is used up**, it depends on your Tesla developer account:
+
+- **No payment method** (or a billing limit of 0): Tesla closes the API until the next
+  month. You are not billed.
+- **Payment method and a higher billing limit:** Tesla bills the excess to you, up to the
+  limit you set.
+
+To avoid bills, do not add a payment method, or keep the billing limit at 0. Tesla can
+change its prices and credit at any time, so check
+[Tesla's billing page](https://developer.tesla.com/docs/fleet-api/billing-and-limits).
+
+> ⚠️ **If Tesla closes the API during a charge**, the charge continues at its last current,
+> and nothing here can lower or stop it. Use the Tesla app or the car.
+
+---
+
+## Status
+
+**Beta.** Tested live with a Model 3, a Gen 3 Wall Connector, a Shelly Pro 3EM and a
+3 × 25 A main fuse on Home Assistant 2026.12. The current was lowered in about 15 seconds
+in a real overload, and raised again when there was room. The logic is also tested against
+a simulated house and car.
+
+Not tested with a real car yet: long-term use, price and time window control, other
+models, other meters, single-phase homes, and the wall connector sync.
+
+**Known limitations**
+
+- Everything goes through Tesla's cloud. Without internet nothing can be controlled.
+- If Home Assistant restarts while the car sleeps, the car's data is unknown and charging
+  is not started until the car wakes up, for example when you open the Tesla app.
+- A charge started in the Tesla app can go unnoticed for 10 minutes without the optional
+  wall connector sync.
+- With solar panels or a battery, many meters show exported current as a positive number.
+  The controller then sees load that is not there and lowers the current for no reason.
+- One car only.
 
 ---
 
 ## Requirements
 
-- Home Assistant with the **Tesla Fleet** integration configured (see setup).
+- Home Assistant 2024.10 or newer (tested with 2026.12) with the **Tesla Fleet** integration configured (see setup).
 - A **Tesla Developer** account (free) and a public key hosted somewhere HTTPS —
   this guide uses [FleetKey.net](https://fleetkey.net), which hosts it for you.
 - A **virtual key** paired to the vehicle (required for command signing on
   Model 3 / Y / newer S / X).
 - A whole-house energy meter exposing **per-phase current** (e.g. Shelly Pro
-  3EM) — only needed for the load-balancing mode.
+  3EM) — only needed for the load-balancing mode. It must report at least every 20
+  seconds, or the current drops to the minimum. In a single-phase home, use the same
+  sensor for all three phases.
 - A **spot-price** sensor in EUR/kWh (e.g. the Nord Pool integration) — only
   needed for the spot-price mode.
 
@@ -210,7 +254,13 @@ Run the tests with `pip install jinja2 pyyaml` and
 `python -m unittest discover -s tests`. They run the real package file against a
 simulated house and car, which is not the same as a full Home Assistant.
 
+## Reporting problems
+
+Open an [issue](https://github.com/artepe/TeslaDynamicCharge/issues) with your Home
+Assistant version, car, meter, and the trace of **EV charge controller** (Settings →
+Automations → EV charge controller → Traces). Remove the car's location, VIN and tokens first.
+
 ## License
 
-MIT — see [LICENSE](LICENSE). Not affiliated with or endorsed by Tesla, Inc.
+MIT — see [LICENSE](LICENSE). Free to use, without any warranty and at your own risk. Not affiliated with or endorsed by Tesla, Inc.
 "Tesla" is a trademark of Tesla, Inc.
