@@ -207,7 +207,7 @@ class World:
             raise CommandFailed(name)
         self.awake = True
         if name == "number.set_value":
-            assert isinstance(value, int) and 0 <= value <= 32, value
+            assert isinstance(value, int) and 0 <= value <= 48, value
             self.pending.append((self.t + 1, lambda: setattr(self, "real_a", float(value))))
             self.set(target, str(value))
         else:
