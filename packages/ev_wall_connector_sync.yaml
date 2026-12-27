@@ -1,0 +1,30 @@
+# =============================================================================
+# Optional: needs the local "Tesla Wall Connector" integration.
+#
+# Home Assistant polls the car only every 10 minutes, so a charge started or stopped
+# in the Tesla app is noticed late. The wall connector tells it at once over the local
+# network, and the car's data is then fetched right away (one data request, 0.002 USD).
+#
+# >>> EDIT THESE to match your own entities:
+#   binary_sensor.tesla_wall_connector_contactor_closed, switch.charge
+# =============================================================================
+
+automation:
+  - id: evc_wall_connector_sync
+    alias: EV wall connector sync
+    description: Fetches the car's data when the wall connector starts or stops charging.
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.tesla_wall_connector_contactor_closed
+        to: ["on", "off"]
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.evc_master_enable','on')
+             and states('switch.charge') != trigger.to_state.state }}
+    actions:
+      - delay: "00:00:03"
+      - action: homeassistant.update_entity
+        data: { entity_id: switch.charge }

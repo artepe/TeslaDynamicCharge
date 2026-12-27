@@ -13,6 +13,7 @@ EXTERNAL = {
     "sensor.phase_a_current", "sensor.phase_b_current", "sensor.phase_c_current", "sensor.nordpool",
     "number.charge_current", "number.charge_limit", "switch.charge", "sensor.charging", "sensor.battery_level",
     "binary_sensor.charge_cable", "binary_sensor.status", "device_tracker.location", "sensor.speed", "sensor.odometer",
+    "binary_sensor.tesla_wall_connector_contactor_closed",
 }
 SERVICES = {"input_datetime.set_datetime", "input_number.set_value",
             "number.set_value", "switch.turn_on", "switch.turn_off"}
@@ -59,13 +60,13 @@ class Balancing(unittest.TestCase):
         w.run(200)
         self.assertTrue(w.real_on)
 
-    def test_raises_once_after_five_minutes_of_room(self):
+    def test_raises_once_after_two_minutes_of_room(self):
         w = World(house=14, car_a=9, charging=True).run(300)
         self.assertEqual(w.commands, [])
         w.house = 5
-        w.run(280)
+        w.run(100)
         self.assertEqual(w.commands, [])
-        w.run(320)
+        w.run(500)
         self.assertEqual([c[1:] for c in w.commands], [("set_value", 16)])
         self.assertLessEqual(w.total(), 23)
 
@@ -73,7 +74,7 @@ class Balancing(unittest.TestCase):
         w = World(house=14, car_a=9, charging=True)
         for _ in range(10):
             w.house = 5
-            w.run(120)
+            w.run(90)
             w.house = 14
             w.run(60)
         self.assertEqual(w.commands, [])
@@ -90,6 +91,44 @@ class Balancing(unittest.TestCase):
         self.assertFalse(w.real_on)
         w.run(1200)
         self.assertEqual(len(w.commands), 2)             # no restart on old data
+
+
+class NeverPause(unittest.TestCase):
+    def test_minimum_current_is_kept_when_it_does_not_fit(self):
+        w = World(house=17.5, car_a=8, charging=True, margin=5, keep=True).run(1800)
+        self.assertTrue(w.real_on)
+        self.assertEqual([c[1:] for c in w.commands], [("set_value", 5)])
+
+    def test_same_load_pauses_without_the_option(self):
+        self.assertFalse(World(house=17.5, car_a=8, charging=True, margin=5).run(600).real_on)
+
+    def test_current_returns_when_there_is_room(self):
+        w = World(house=22, car_a=10, charging=True, max_a=10, keep=True).run(300)
+        self.assertEqual((w.real_on, w.real_a), (True, 5))
+        w.house = 10
+        w.run(180)
+        self.assertEqual(w.real_a, 10)
+
+    def test_silent_meter_keeps_the_minimum(self):
+        w = World(house=5, car_a=16, charging=True, keep=True)
+        w.meter_ok = False
+        w.run(900)
+        self.assertEqual((w.real_on, w.real_a), (True, 5))
+
+    def test_start_uses_the_margin_but_not_more_than_the_fuse(self):
+        w = World(house=18, margin=5, keep=True).run(120)
+        self.assertEqual((w.real_on, w.real_a, w.over), (True, 5, 0))
+        self.assertEqual(World(house=20, margin=5, keep=True).run(900).commands, [])
+
+    def test_price_still_stops(self):
+        w = World(charging=True, price=0.30, keep=True, on=("master", "loadbalance", "spot")).run(60)
+        self.assertFalse(w.real_on)
+
+
+class Lowering(unittest.TestCase):
+    def test_lowers_only_as_much_as_needed(self):
+        w = World(house=10, car_a=15, charging=True).run(120)      # 25 A, limit 23 A
+        self.assertEqual([c[1:] for c in w.commands], [("set_value", 12)])
 
 
 class Outage(unittest.TestCase):

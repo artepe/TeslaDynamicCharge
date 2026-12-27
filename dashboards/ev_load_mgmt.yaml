@@ -11,6 +11,8 @@ cards:
       - type: divider
       - entity: input_boolean.evc_loadbalance_enable
         name: Load balancing (main fuse)
+      - entity: input_boolean.evc_keep_charging
+        name: Never pause for load
       - entity: input_boolean.evc_spot_enable
         name: Spot-price control
       - entity: input_boolean.evc_window_enable

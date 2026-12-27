@@ -45,13 +45,17 @@ target = charge_current_now + (fuse_limit − margin − max_phase_current)
          clamped to [min_amps, max_amps]
 ```
 
-- **Lowering** happens at once. Raising waits for 5 minutes of room for 3 A more.
+- **Lowering** happens at once. Raising waits for 2 minutes of room for 3 A more.
   Both leave 1 A spare, so small load changes need no new command.
 - **The car's own limit** counts: the current never goes above what the car or cable allows.
 - **Starting** needs 5 minutes of room for the minimum current. The first current
   is calculated without the car: `fuse_limit − margin − max_phase_current`.
 - **Pausing:** if even the minimum current does not fit for a minute, charging
   stops. At or over the fuse limit it stops without that wait.
+- **Never pause** (`evc_keep_charging`, off by default): load balancing then only lowers
+  the current to the minimum and never stops the charge. Something else in the house has
+  to yield, or the fuse stays overloaded. A notification comes after two minutes over the
+  limit. Price and time window still stop the charge.
 - **Silent meter:** after 30 s the current drops to the minimum, after 3 minutes
   charging stops. It does not restart on old data.
 - **Only at home:** nothing is sent unless the car's tracker says `home`, so
@@ -196,6 +200,7 @@ top of that file to match your vehicle.
 
 ```
 packages/ev_load_mgmt.yaml          the three-mode charge controller
+packages/ev_wall_connector_sync.yaml notices charging started in the Tesla app (optional)
 packages/tesla_location_logger.yaml location logging + map helpers
 dashboards/ev_load_mgmt.yaml        Lovelace cards
 tests/                              simulated house and car, reference check

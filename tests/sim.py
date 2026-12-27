@@ -45,7 +45,7 @@ def is_number(v):
 
 class World:
     def __init__(self, house=5.0, car_a=16, charging=False, awake=True, home=True, soc=50, price=0.05,
-                 on=("master", "loadbalance"), fuse=25, margin=2, min_a=5, max_a=16, fail=(), car_max=16, budget=0.15):
+                 on=("master", "loadbalance"), fuse=25, margin=2, min_a=5, max_a=16, fail=(), car_max=16, budget=0.15, keep=False):
         self.t, self.s, self.house, self.fail = T0, {}, house, set(fail)
         self.draw = float(car_a) if charging else 0.0
         self.real_a, self.real_on, self.awake = float(car_a), charging, awake
@@ -60,6 +60,7 @@ class World:
             self.set(f"input_boolean.evc_{k}_enable", "on" if k in on else "off")
         for k, v in dict(fuse_limit_a=fuse, margin_a=margin, min_a=min_a, max_a=max_a, spot_threshold_c=10).items():
             self.set(f"input_number.evc_{k}", str(float(v)))
+        self.set("input_boolean.evc_keep_charging", "on" if keep else "off")
         self.set("input_datetime.evc_window_start", "22:00:00", timestamp=22 * 3600)
         self.set("input_datetime.evc_window_end", "07:00:00", timestamp=7 * 3600)
         self.set("input_datetime.evc_last_command", "x", timestamp=T0 - 9999)
