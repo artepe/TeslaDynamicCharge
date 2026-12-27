@@ -12,11 +12,15 @@ PKG = pathlib.Path(__file__).parents[1] / "packages" / "ev_load_mgmt.yaml"
 PHASES = ["sensor.phase_a_current", "sensor.phase_b_current", "sensor.phase_c_current"]
 TESLA = ["switch.charge", "number.charge_current", "sensor.charging", "binary_sensor.status", "sensor.battery_level",
          "number.charge_limit", "binary_sensor.charge_cable", "device_tracker.location"]
+BLE = {"charging": "switch.tesla_ble_charging", "state": "sensor.tesla_ble_charging_state",
+       "current": "number.tesla_ble_charging_amps", "battery": "sensor.tesla_ble_battery",
+       "limit": "number.tesla_ble_charge_limit", "cable": "binary_sensor.tesla_ble_charge_cable_connected",
+       "asleep": "binary_sensor.tesla_ble_asleep", "home": "device_tracker.tesla_ble_location"}
 T0 = dt.datetime(2026, 1, 15, 23, 0).timestamp()
 
 
 class CommandFailed(Exception):
-    pass
+    """The action raised an error, or a wait timed out. Home Assistant ends the run there."""
 
 
 def slug(name):
@@ -45,7 +49,8 @@ def is_number(v):
 
 class World:
     def __init__(self, house=5.0, car_a=16, charging=False, awake=True, home=True, soc=50, price=0.05,
-                 on=("master", "loadbalance"), fuse=25, margin=2, min_a=5, max_a=16, fail=(), car_max=16, budget=0.15, keep=False):
+                 on=("master", "loadbalance"), fuse=25, margin=2, min_a=5, max_a=16, fail=(), car_max=16, budget=0.15, keep=False,
+                 ble=False, fleet=True):
         self.t, self.s, self.house, self.fail = T0, {}, house, set(fail)
         self.draw = float(car_a) if charging else 0.0
         self.real_a, self.real_on, self.awake = float(car_a), charging, awake
@@ -56,6 +61,10 @@ class World:
         self.events, self.waiting, self.notes = [], [], []
         self.state_autos = [a for a in self.pkg["automation"] if any(t["trigger"] == "state" for t in a["triggers"])]
         self.online, self.saved, self.refreshes = True, {}, 0
+        # Bluetooth: the link is up, commands get no answer, the car cannot be read, seconds until it answers
+        self.ble, self.link, self.ble_lost, self.ble_deaf, self.ble_delay, self.ble_commands = ble, ble, False, False, 2, []
+        self.fleet, self.soc, self.car_max, self.ble_refreshes = fleet, soc, car_max, 0
+        self.ble_read = self.idle_since = T0
         self.env = Environment()
         self._jinja()
         for k in ("master", "loadbalance", "spot", "window"):
@@ -80,11 +89,16 @@ class World:
         self.set("sensor.battery_level", str(soc))
         self.set("number.charge_limit", "80")
         self.poll(force=True)
-        for s in self.s.values():
-            s.last_changed = T0 - 9999
+        if not fleet:
+            for e in TESLA:
+                self.s.pop(e, None)
+        if ble:
+            self.ble_poll()
         self.meter()
         self.delay = {}
         self.templates(first=True)
+        for s in self.s.values():
+            s.last_changed = T0 - 9999
 
     # --- Home Assistant pieces
     def set(self, e, state, **attrs):
@@ -134,10 +148,12 @@ class World:
             for kind, items in block.items():
                 for i in items:
                     e = f"{kind}.{slug(i['name'])}"
-                    if "availability" in i and self.render(i["availability"]) is not True:
+                    v = {"this": self.s.get(e) or NS(state="unknown", attributes={})}
+                    if "availability" in i and self.render(i["availability"], v) is not True:
                         self.set(e, "unavailable")
                         continue
-                    val = self.render(i["state"])
+                    val = self.render(i["state"], v)
+                    attrs = {k: self.render(x, v) for k, x in i.get("attributes", {}).items()}
                     if kind == "binary_sensor":
                         d = i.get("delay_on")
                         if val is True and d and not first:
@@ -149,11 +165,13 @@ class World:
                         elif first:
                             self.delay[e] = self.t - 9999
                         val = "on" if val is True else "off"
-                    self.set(e, str(val))
+                    self.set(e, str(val), **attrs)
 
     # --- car and house
     def poll(self, force=False):
         """Tesla Fleet polls every 10 minutes; a sleeping car keeps its old values."""
+        if not self.fleet:
+            return
         if not self.online:
             for e in TESLA:
                 if self.s[e].state != "unavailable":
@@ -168,11 +186,51 @@ class World:
             self.set("sensor.charging", "charging" if self.real_on else "stopped")
             self.set("switch.charge", "on" if self.real_on else "off")
             self.set("number.charge_current", str(int(self.real_a)))
+        for e in TESLA:
+            self.set(e, self.s[e].state)                 # every entity is written again, changed or not
+
+    def ble_poll(self):
+        """Tesla BLE reads the car."""
+        self.ble_read = self.t
+        self.ble_values = dict(
+            charging="on" if self.real_on else "off", state="Charging" if self.real_on else "Stopped",
+            current=str(int(self.real_a)), battery=str(self.soc), limit="80", cable="on",
+            asleep="off" if self.awake else "on", home="home")
+        self.ble_show()
+
+    def ble_show(self):
+        """The entities are unavailable without the link. After that they first show the last values."""
+        for k, e in BLE.items():
+            if self.link:
+                self.set(e, self.ble_values[k], stale=self.t - self.ble_read > 120, max=self.car_max)
+            else:
+                self.set(e, "home" if k == "home" else "unavailable")
+
+    def ble_tick(self):
+        """A charging car is read every 10 s and an idle one every 30 s. After 11 idle minutes it is
+        read only every 11 minutes, so that it can fall asleep."""
+        if self.ble_values["charging"] == "on":
+            self.idle_since = self.t
+        every = 10 if self.idle_since == self.t else 30 if self.t - self.idle_since < 660 else 660
+        if self.awake and self.t - self.ble_read >= every and not self.ble_deaf:
+            self.ble_poll()
+        else:
+            self.ble_show()
+
+    def bluetooth(self, link):
+        """The Bluetooth link goes down or comes back. The car is read 2 s after that."""
+        self.link = link
+        if link:
+            self.pending.append((self.t + 2, self.ble_poll))
+        self.ble_show()
+        self.templates()
 
     def app(self, on):
         """The user starts or stops charging in the Tesla app; the wall connector sync tells at once."""
         self.real_on = on
         self.poll()
+        if self.link:
+            self.ble_poll()
         self.templates()
 
     def total(self):
@@ -196,13 +254,15 @@ class World:
                 self.meter()
             if int(self.t - T0) % 600 == 0:
                 self.poll()
+            if self.link:
+                self.ble_tick()
             self.templates()
             if int(self.t - T0) % 60 == 0:
                 self.fire(self.refresh, "outage")
             self.state_triggers()
 
-    def fire(self, auto, trigger_id):
-        v = {"trigger": NS(id=trigger_id)}
+    def fire(self, auto, trigger_id, **trigger):
+        v = {"trigger": NS(id=trigger_id, **trigger)}
         if all(self.render(c["value_template"], v) is True for c in auto.get("conditions", [])):
             self.sequence(auto["actions"], v)
 
@@ -231,7 +291,12 @@ class World:
             self.poll()
             self.templates()
             return
-        target = a["target"]["entity_id"]
+        target = self.render(a["target"]["entity_id"], v)
+        if name == "button.press":
+            self.ble_refreshes += 1
+            self.ble_poll()
+            self.templates()
+            return
         if name.startswith("input_boolean."):
             self.set(target, "on" if name.endswith("on") else "off")
             return
@@ -245,6 +310,9 @@ class World:
         if name == "number.set_value" and value > self.s[target].attributes["max"]:
             self.rejected += 1                           # Home Assistant refuses it, nothing is sent
             raise CommandFailed(name)
+        if target in BLE.values():
+            self.ble_call(name, value)
+            return
         self.commands.append((int(self.t - T0), name.split(".")[1], value))
         self.advance(2 if self.awake else 20)
         if name in self.fail:
@@ -258,6 +326,26 @@ class World:
             on = name == "switch.turn_on"
             self.pending.append((self.t + 1, lambda: setattr(self, "real_on", on)))
             self.set(target, "on" if on else "off")
+        self.templates()
+
+    def ble_call(self, name, value):
+        """Returns at once. The car obeys a little later, and its data is read again after that."""
+        if not self.link:
+            raise CommandFailed(name)
+        self.ble_commands.append((int(self.t - T0), name.split(".")[1], value))
+        if self.ble_lost:
+            return
+        if name == "number.set_value":
+            assert isinstance(value, int) and 0 <= value <= 48, value
+
+        def obey():
+            self.awake, self.idle_since = True, self.t
+            if name == "number.set_value":
+                self.real_a = float(value)
+            else:
+                self.real_on = name == "switch.turn_on"
+        when = self.t + self.ble_delay + (0 if self.awake else 15)
+        self.pending += [(when, obey), (when + 2, self.ble_poll)]
 
     def sequence(self, steps, v):
         for a in steps:
@@ -265,8 +353,7 @@ class World:
                 if self.render(a["value_template"], v) is not True:
                     return False
             elif "if" in a:
-                if self.render(a["if"], v) is True and not self.sequence(a["then"], v):
-                    return False
+                self.sequence(a["then"] if self.render(a["if"], v) is True else a.get("else", []), v)
             elif "choose" in a:
                 for c in a["choose"]:
                     if self.render(c["conditions"], v) is True:
@@ -274,6 +361,16 @@ class World:
                         break
                 else:
                     self.sequence(a.get("default", []), v)
+            elif "delay" in a:
+                h, m, s = map(int, a["delay"].split(":"))
+                self.advance(h * 3600 + m * 60 + s)
+            elif "wait_template" in a:
+                assert a["continue_on_timeout"] is False
+                end = self.t + float(self.render(a["timeout"]["seconds"], v))
+                while self.render(a["wait_template"], v) is not True:
+                    if self.t >= end:
+                        raise CommandFailed("timeout")
+                    self.advance(1)
             else:
                 self.call(a, v)
         return True

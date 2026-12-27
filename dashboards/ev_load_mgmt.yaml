@@ -32,6 +32,8 @@ cards:
         name: Command cost today (estimate)
       - entity: input_number.evc_failures
         name: Failed commands in a row
+      - entity: sensor.ev_car
+        name: Connection to the car
 
   - type: entities
     title: Limits & tuning
@@ -50,20 +52,20 @@ cards:
     entities:
       - entity: sensor.ev_house_max_phase_current
         name: Max phase
-      - entity: number.charge_current
+      - entity: sensor.ev_car_current
         name: Charge A
       - entity: sensor.ev_spot_price_c_kwh
         name: Price
-      - entity: sensor.battery_level
+      - entity: sensor.ev_car_battery
         name: SoC
-      - entity: sensor.charging
+      - entity: sensor.ev_car_charging_state
         name: State
 
   - type: history-graph
     hours_to_show: 24
     entities:
       - sensor.ev_house_max_phase_current
-      - number.charge_current
+      - sensor.ev_car_current
 
   # Location (edit to your device_tracker)
   - type: map

@@ -6,17 +6,17 @@ import unittest
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from sim import PKG, T0, TESLA, World, slug  # noqa: E402
+from sim import BLE, NS, PKG, T0, TESLA, World, slug  # noqa: E402
 
 ROOT = PKG.parents[1]
 EXTERNAL = {
     "sensor.phase_a_current", "sensor.phase_b_current", "sensor.phase_c_current", "sensor.nordpool",
     "number.charge_current", "number.charge_limit", "switch.charge", "sensor.charging", "sensor.battery_level",
     "binary_sensor.charge_cable", "binary_sensor.status", "device_tracker.location", "sensor.speed", "sensor.odometer",
-    "binary_sensor.tesla_wall_connector_contactor_closed",
+    "binary_sensor.tesla_wall_connector_contactor_closed", "button.tesla_ble_force_refresh_vehicle_data", *BLE.values(),
 }
 SERVICES = {"input_boolean.turn_on", "input_boolean.turn_off", "input_datetime.set_datetime", "input_number.set_value",
-            "number.set_value", "switch.turn_on", "switch.turn_off"}
+            "number.set_value", "switch.turn_on", "switch.turn_off", "button.press"}
 
 
 class References(unittest.TestCase):
@@ -352,6 +352,213 @@ class CommandEconomy(unittest.TestCase):
 
     def test_sleeping_car_starts(self):
         self.assertTrue(World(awake=False).run(120).real_on)
+
+
+class Bluetooth(unittest.TestCase):
+    """The car answers over Bluetooth. w.ble_commands went that way, w.commands through Tesla's cloud."""
+
+    def world(self, **kw):
+        return World(ble=True, **{"house": 5, "car_a": 16, "charging": True, **kw})
+
+    def current(self, w):
+        return w.s["sensor.ev_car_current"].state
+
+    def cost(self, w):
+        return float(w.s["input_number.evc_api_cost_today"].state)
+
+    def test_load_step_is_cut_without_the_cloud(self):
+        w = self.world().run(60)
+        w.house = 14                                     # 30 A on a 25 A fuse
+        w.run(120)
+        self.assertEqual([c[1:] for c in w.ble_commands], [("set_value", 8)])
+        self.assertLessEqual(w.over, 30)
+        self.assertEqual((w.total(), w.commands, w.refreshes, self.cost(w)), (22, [], 0, 0))
+
+    def test_current_returns_when_there_is_room(self):
+        w = self.world(house=14, car_a=9).run(300)
+        w.house = 5
+        w.run(300)
+        self.assertEqual((w.real_a, [c[1:] for c in w.ble_commands], w.commands), (16, [("set_value", 16)], []))
+
+    def test_sleeping_car_starts_without_a_paid_wake_up(self):
+        w = self.world(charging=False, awake=False, house=15).run(120)
+        self.assertEqual((w.real_on, w.real_a), (True, 8))
+        self.assertEqual([c[1] for c in w.ble_commands], ["set_value", "turn_on"])
+        self.assertEqual((w.commands, self.cost(w)), ([], 0))
+
+    def test_old_cloud_current_is_not_used_when_the_link_drops(self):
+        w = self.world(house=14).run(60)
+        self.assertEqual((w.real_a, w.s["number.charge_current"].state), (8, "16"))
+        w.bluetooth(False)
+        self.assertEqual(self.current(w), "8")
+        w.house = 17                                     # 25 A, limit 23 A. With 16 A it would raise to 13 A.
+        w.run(30)
+        self.assertEqual([c[1:] for c in w.commands], [("set_value", 5)])
+        self.assertEqual((self.current(w), w.real_a), ("5", 5))
+
+    def test_cloud_is_asked_once_when_the_link_stays_down(self):
+        w = self.world(house=14).run(60)
+        w.bluetooth(False)
+        w.run(50)
+        self.assertEqual((w.refreshes, w.s["sensor.ev_car"].state), (0, "cloud"))
+        w.run(1500)
+        self.assertEqual((w.refreshes, self.current(w), w.commands), (1, "8", []))
+
+    def test_short_drops_change_nothing(self):
+        w = self.world(house=14).run(60)
+        n = len(w.ble_commands)
+        for _ in range(30):
+            w.bluetooth(False)
+            w.run(10)
+            w.bluetooth(True)
+            w.run(110)
+        self.assertEqual((len(w.ble_commands), w.commands, w.refreshes, w.real_a), (n, [], 0, 8))
+
+    def test_unanswered_command_goes_through_the_cloud(self):
+        w = self.world().run(60)
+        w.house, w.ble_lost = 14, True
+        w.run(60)
+        self.assertEqual([c[1:] for c in w.ble_commands], [("set_value", 8)])
+        self.assertEqual([c[1:] for c in w.commands], [("set_value", 8)])
+        self.assertLessEqual(w.over, 45)
+        self.assertEqual((float(w.s["input_number.evc_failures"].state), self.cost(w)), (0, 0.001))
+
+    def test_charging_does_not_start_before_the_first_current_is_confirmed(self):
+        w = self.world(charging=False, house=15)
+        w.ble_lost = True
+        w.run(300)
+        self.assertEqual([c[1] for c in w.ble_commands], ["set_value"])
+        w.run(120)                                       # next try, through the cloud
+        self.assertEqual(([c[1:] for c in w.commands], w.real_a), ([("set_value", 8), ("turn_on", None)], 8))
+
+    def test_works_without_internet(self):
+        w = self.world()
+        w.online = False
+        w.run(700)
+        self.assertEqual(w.s["number.charge_current"].state, "unavailable")
+        w.house = 14
+        w.run(60)
+        self.assertEqual((w.real_a, w.commands, w.refreshes), (8, [], 0))
+
+    def test_unanswered_command_is_repeated_over_bluetooth_without_internet(self):
+        w = self.world()
+        w.online = False
+        w.run(700)
+        w.house, w.ble_lost = 14, True
+        w.run(20)
+        w.ble_lost = False
+        w.run(40)
+        self.assertEqual((w.real_a, w.commands), (8, []))
+
+    def test_nothing_is_sent_when_both_ways_are_down(self):
+        w = self.world()
+        w.online = False
+        w.run(700)
+        w.bluetooth(False)
+        w.house = 14
+        w.run(600)
+        self.assertEqual((w.ble_commands, w.commands, w.s["sensor.ev_car"].state), ([], [], "offline"))
+        w.bluetooth(True)
+        w.run(60)
+        self.assertEqual(w.real_a, 8)
+
+    def test_works_without_tesla_fleet(self):
+        w = self.world(fleet=False, charging=False, house=15).run(120)
+        self.assertEqual((w.real_on, w.real_a), (True, 8))
+        w.house = 18
+        w.run(60)
+        self.assertEqual(w.real_a, 5)
+        w.bluetooth(False)
+        w.house = 30
+        n = len(w.ble_commands)
+        self.assertEqual((len(w.run(600).ble_commands), w.commands), (n, []))
+
+    def test_manual_stop_is_respected_also_when_the_link_drops(self):
+        w = self.world().run(700)
+        w.real_on = False                                # stopped in the car, noticed at the next Bluetooth poll
+        w.run(60)
+        self.assertEqual(w.s["input_boolean.evc_manual_stop"].state, "on")
+        for _ in range(20):
+            w.bluetooth(False)
+            w.run(90)
+            w.bluetooth(True)
+            w.run(300)
+        self.assertEqual((w.ble_commands, w.commands, w.real_on), ([], [], False))
+
+    def test_own_stop_is_not_taken_for_a_manual_one(self):
+        w = self.world(price=0.30, on=("master", "loadbalance", "spot")).run(400)
+        self.assertEqual(([c[1] for c in w.ble_commands], w.real_on), (["turn_off"], False))
+        self.assertEqual(w.s["input_boolean.evc_manual_stop"].state, "off")
+        w.set("sensor.nordpool", "0.05")
+        self.assertTrue(w.run(60).real_on)
+
+    def test_spent_budget_does_not_stop_bluetooth(self):
+        w = self.world(house=14, car_a=9, budget=0.05)
+        w.set("input_number.evc_api_cost_today", "0.05")
+        w.set("input_datetime.evc_last_attempt", "x", timestamp=w.t - 60)
+        w.run(60)
+        w.house = 5
+        w.run(300)
+        self.assertEqual((w.real_a, w.commands), (16, []))
+
+    def test_away_from_home_sends_nothing(self):
+        w = self.world(home=False, house=30, price=1.0, on=("master", "loadbalance", "spot"))
+        w.bluetooth(False)
+        w.advance(1)
+        w.poll()                                         # the car has left, the cloud knows it
+        self.assertEqual((w.run(1300).commands, w.ble_commands), ([], []))
+
+    def test_idle_car_is_not_kept_awake_or_paid_for(self):
+        w = self.world(charging=False, price=0.30, on=("master", "loadbalance", "spot")).run(3 * 3600)
+        self.assertEqual(w.s["binary_sensor.ev_bluetooth_fresh"].state, "off")      # read a while ago
+        self.assertEqual((w.refreshes, w.ble_commands, w.commands), (0, [], []))
+        w.set("sensor.nordpool", "0.05")
+        w.run(60)
+        self.assertEqual((w.real_on, w.commands, self.cost(w)), (True, [], 0))
+
+    def test_current_is_not_raised_by_old_values_when_bluetooth_is_deaf(self):
+        w = self.world().run(60)
+        w.house, w.ble_lost, w.ble_deaf = 14, True, True     # the link is up, but nothing gets through
+        w.run(40)
+        self.assertEqual((w.real_a, w.s["number.tesla_ble_charging_amps"].state), (8, "16"))
+        w.house, highest = 17, 0
+        for _ in range(60):
+            w.run(10)
+            highest = max(highest, w.real_a)
+        self.assertEqual((highest, w.real_a, self.current(w)), (8, 5, "5"))
+
+    def test_start_through_the_cloud_is_balanced_although_bluetooth_is_deaf(self):
+        w = self.world(charging=False, price=0.30, on=("master", "loadbalance", "spot")).run(3600)
+        w.ble_lost = w.ble_deaf = True                   # the link is up, but nothing gets through
+        w.set("sensor.nordpool", "0.05")
+        w.run(700)
+        self.assertEqual([c[1] for c in w.commands], ["set_value", "turn_on"])
+        w.house = 14
+        w.run(90)
+        self.assertEqual((w.real_a, w.s["sensor.ev_car_current"].state), (8, "8"))
+
+    def test_old_values_after_a_reconnect_do_no_harm(self):
+        w = self.world().run(60)
+        w.bluetooth(False)
+        w.house = 14
+        w.run(40)
+        self.assertEqual((w.real_a, [c[1:] for c in w.commands]), (8, [("set_value", 8)]))
+        w.bluetooth(True)                                # shows 16 A until the car is read
+        self.assertEqual(self.current(w), "16")
+        w.run(300)
+        self.assertEqual((self.current(w), w.ble_commands, len(w.commands)), ("8", [], 1))
+
+    def test_wall_connector_asks_the_car_over_bluetooth_if_it_can(self):
+        auto = yaml.safe_load((ROOT / "packages" / "ev_wall_connector_sync.yaml").read_text())["automation"][0]
+        for link, asked in ((True, (1, 0)), (False, (0, 1))):
+            w = self.world().run(20)
+            w.bluetooth(link)
+            w.real_on = False
+            w.fire(auto, None, to_state=NS(state="off"))
+            self.assertEqual((w.ble_refreshes, w.refreshes), asked)
+            self.assertEqual(w.s["binary_sensor.ev_car_charging"].state, "off")
+            w.fire(auto, None, to_state=NS(state="off"))
+            self.assertEqual((w.ble_refreshes, w.refreshes), asked)      # already known
 
 
 if __name__ == "__main__":

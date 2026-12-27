@@ -3,10 +3,12 @@
 #
 # Home Assistant polls the car only every 10 minutes, so a charge started or stopped
 # in the Tesla app is noticed late. The wall connector tells it at once over the local
-# network, and the car's data is then fetched right away (one data request, 0.002 USD).
+# network, and the car's data is then fetched right away: over Bluetooth if it works,
+# otherwise from the cloud (one data request, 0.002 USD).
 #
 # >>> EDIT THESE to match your own entities:
 #   binary_sensor.tesla_wall_connector_contactor_closed, switch.charge
+#   With Bluetooth also button.tesla_ble_force_refresh_vehicle_data
 # =============================================================================
 
 automation:
@@ -23,8 +25,13 @@ automation:
       - condition: template
         value_template: >-
           {{ is_state('input_boolean.evc_master_enable','on')
-             and states('switch.charge') != trigger.to_state.state }}
+             and states('binary_sensor.ev_car_charging') != trigger.to_state.state }}
     actions:
       - delay: "00:00:03"
-      - action: homeassistant.update_entity
-        data: { entity_id: switch.charge }
+      - if: "{{ is_state('binary_sensor.ev_bluetooth_ready','on') }}"
+        then:
+          - action: button.press
+            target: { entity_id: button.tesla_ble_force_refresh_vehicle_data }
+        else:
+          - action: homeassistant.update_entity
+            data: { entity_id: switch.charge }
