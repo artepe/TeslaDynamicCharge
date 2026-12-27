@@ -10,6 +10,8 @@ from jinja2 import Environment
 
 PKG = pathlib.Path(__file__).parents[1] / "packages" / "ev_load_mgmt.yaml"
 PHASES = ["sensor.phase_a_current", "sensor.phase_b_current", "sensor.phase_c_current"]
+TESLA = ["switch.charge", "number.charge_current", "sensor.charging", "binary_sensor.status", "sensor.battery_level",
+         "number.charge_limit", "binary_sensor.charge_cable", "device_tracker.location"]
 T0 = dt.datetime(2026, 1, 15, 23, 0).timestamp()
 
 
@@ -50,6 +52,8 @@ class World:
         self.meter_ok, self.commands, self.pending, self.over, self.rejected = True, [], [], 0, 0
         self.pkg = yaml.safe_load(PKG.read_text())
         self.auto = self.pkg["automation"][0]
+        self.refresh = next(a for a in self.pkg["automation"] if a["id"] == "evc_refresh")
+        self.online, self.saved, self.refreshes = True, {}, 0
         self.env = Environment()
         self._jinja()
         for k in ("master", "loadbalance", "spot", "window"):
@@ -142,6 +146,15 @@ class World:
     # --- car and house
     def poll(self, force=False):
         """Tesla Fleet polls every 10 minutes; a sleeping car keeps its old values."""
+        if not self.online:
+            for e in TESLA:
+                if self.s[e].state != "unavailable":
+                    self.saved[e] = self.s[e].state
+                    self.set(e, "unavailable")
+            return
+        for e, v in self.saved.items():
+            self.set(e, v)
+        self.saved = {}
         self.set("binary_sensor.status", "on" if self.awake else "off")
         if self.awake or force:
             self.set("sensor.charging", "charging" if self.real_on else "stopped")
@@ -170,6 +183,10 @@ class World:
             if int(self.t - T0) % 600 == 0:
                 self.poll()
             self.templates()
+            if int(self.t - T0) % 60 == 0 and self.render(self.refresh["conditions"][0]["value_template"]) is True:
+                self.refreshes += 1
+                self.poll()
+                self.templates()
 
     def call(self, a, v):
         name, target = a["action"], a["target"]["entity_id"]

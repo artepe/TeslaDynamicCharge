@@ -333,6 +333,27 @@ automation:
         target: { entity_id: input_number.evc_failures }
         data: { value: 0 }
 
+  # After a failed poll the Tesla entities stay unavailable until the next poll, up to 10
+  # minutes, and nothing can be controlled. Ask again every minute for the first hour.
+  # The hour limits the cost if Tesla keeps answering with billable errors.
+  - id: evc_refresh
+    alias: EV refresh after outage
+    description: Fetches the car's data every minute while it is unavailable and the master switch is on.
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: time_pattern
+        minutes: "/1"
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ is_state('input_boolean.evc_master_enable','on')
+             and is_state('switch.charge','unavailable')
+             and as_timestamp(now()) - as_timestamp(states['switch.charge'].last_changed) < 3600 }}
+    actions:
+      - action: homeassistant.update_entity
+        data: { entity_id: switch.charge }
+
   - id: evc_alert
     alias: EV charge controller alert
     description: Tells when commands keep failing or the daily command budget is used up.
