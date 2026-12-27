@@ -1,4 +1,4 @@
-# Wireless EV Charging Load Management for Home Assistant (Tesla Fleet)
+# Wireless EV Charging Load Management for Home Assistant (Tesla Fleet and Bluetooth)
 
 > 🧪 **Beta.** Tested with one car in one house so far (see [Status](#status)). Stay near
 > the car for the first charges, and please [report problems](https://github.com/artepe/TeslaDynamicCharge/issues).
@@ -8,12 +8,15 @@
 > method, **Tesla bills you**. The bill comes from Tesla, never from the author of this
 > project, who receives nothing. You use your own Tesla developer account and are
 > responsible for its costs. See [What it costs](#what-it-costs).
+> Commands over [Bluetooth](#bluetooth-optional) cost nothing.
 
 Control a Tesla's charging **entirely wirelessly** from Home Assistant — no
 wallbox, no RS485, no CT clamp on the car cable. It uses the official
 [Tesla Fleet](https://www.home-assistant.io/integrations/tesla_fleet/)
 integration (cloud API with command signing) plus your existing whole-house
-energy meter, and adds three independent, individually switchable control modes:
+energy meter. If Home Assistant can hear the car over Bluetooth, the commands go
+[straight to the car](#bluetooth-optional) and the cloud is only the backup. It adds
+three independent, individually switchable control modes:
 
 | Mode | What it does | Toggle |
 |------|--------------|--------|
@@ -26,7 +29,7 @@ thing. Everything ships **off by default** — nothing touches the car until you
 turn it on.
 
 > ⚠️ **Not a hardware safety device.** Load balancing is a *soft* cap enforced
-> over a cloud API, so it reacts in seconds, not milliseconds. Keep a sensible
+> over Bluetooth or a cloud API, so it reacts in seconds, not milliseconds. Keep a sensible
 > margin and rely on a correctly sized fuse/breaker as the real protection.
 
 ---
@@ -35,14 +38,15 @@ turn it on.
 
 ```
         ┌──────────────────────┐        spot price (Nord Pool)
-        │  Home Assistant       │◀───────────────────────────────
-        │                       │
- phase  │  sensor.phase_a/b/c_  │        ┌────────────────────────┐
- meter ─▶  current               │  set   │  Tesla Fleet API       │
-(Shelly)│                       │  amps  │  (signed commands)     │
-        │  automation:          │───────▶│                        │───▶ 🚗
-        │  EV charge controller │        │  number.charge_current │
-        └───────────────────────┘        └────────────────────────┘
+        │  Home Assistant      │◀───────────────────────────────
+        │                      │
+ phase  │  sensor.phase_a/b/c_ │   1.   ┌────────────────────────┐
+ meter ─▶  current              │───────▶│  Bluetooth (optional)  │───▶ 🚗
+(Shelly)│                      │        └────────────────────────┘
+        │  automation:         │   2.   ┌────────────────────────┐
+        │  EV charge controller│───────▶│  Tesla Fleet API       │───▶ 🚗
+        └──────────────────────┘        │  (signed commands)     │
+                                        └────────────────────────┘
 ```
 
 The controller runs every 10 s. The target charge current is computed
@@ -77,14 +81,68 @@ target = charge_current_now + (fuse_limit − margin − max_phase_current)
   tried at most every 5 minutes, or every 15 minutes when the car sleeps.
 - **Failed commands** are repeated after 20 s, 1, 2 and 5 minutes, then every 15 minutes.
   After three failures in a row Home Assistant shows a notification.
-- **Internet outage:** nothing can be lowered or stopped while the connection is down.
-  With the master switch on, the car's data is fetched again every minute for the first
-  hour, so control returns about a minute after the connection does.
+- **Internet outage:** without Bluetooth nothing can be lowered or stopped while the
+  connection is down. With the master switch on, the car's data is fetched again every minute
+  for the first hour, so control returns about a minute after the connection does.
 - **Daily budget:** when `evc_api_budget_day` is used up, nothing is started or raised
-  until midnight. Lowering and stopping always work.
+  through the cloud until midnight. Lowering and stopping always work.
 
 While the master switch is on, charging you start by hand is also stopped when the
 price or time window does not allow it. Turn the master switch off to override.
+
+---
+
+## Bluetooth (optional)
+
+With the [Tesla BLE](https://github.com/yoziru/ha-tesla-ble) integration Home Assistant talks
+to the car directly, without internet, Tesla's cloud or the API bill.
+
+| | Tesla Fleet only | With Bluetooth |
+|---|---|---|
+| Command | 0.001 USD, wake-up 0.02 USD | free |
+| Car's data while charging | every 10 minutes | every 10 seconds |
+| Internet or Tesla's cloud down | nothing can be controlled | works |
+
+How the two work together:
+
+- **Bluetooth first.** After each command the controller waits until the car's own data shows
+  the change. Without that, the next try goes through the cloud about 20 seconds later.
+- **The newest data wins.** When the link is lost, the last values stay in use until the cloud
+  has been asked, which happens after a minute. An old cloud value never replaces a newer one.
+- **Tesla Fleet is still useful:** it is the backup, and it knows where the car is. Bluetooth
+  works without it too, but then nothing can be controlled while the link is down.
+- `sensor.ev_car` shows the way in use: `bluetooth`, `cloud` or `offline`.
+
+### What you need
+
+- A Bluetooth adapter in Home Assistant that can connect to the car where it charges. The
+  Raspberry Pi's own adapter has been enough at about -80 dBm, with one break of 23 seconds in
+  the first charge. If the signal is weaker, move the adapter closer to the car.
+- Bluetooth proxies are not a way out yet: Shelly devices cannot connect to the car at all, and
+  Tesla BLE 1.1.15 [drops commands](https://github.com/yoziru/ha-tesla-ble/issues/55) sent
+  through an ESPHome proxy.
+- A key card of the car, and a few minutes in the car.
+- One free connection. The car accepts three at a time, and phones and watches use them too.
+
+### Set it up
+
+1. Install **Tesla BLE** from *Settings → Marketplace* (from HACS in Home Assistant 2026.10
+   and older) and add your car. Choose **Charging controls** as the key's access: such a key
+   cannot unlock or start the car.
+2. Sit in the car, start the pairing, put the key card on the centre console and approve the
+   new key on the screen. If the connection drops, press **Pair vehicle** and try again. That
+   button is disabled by default. The car lists its keys under *Controls → Locks*, and the key
+   can be removed there.
+3. Walk away and check that the car still **locks itself**. One owner has
+   [reported](https://github.com/yoziru/esphome-tesla-ble/issues/312) that it no longer did so
+   reliably after a key like this was added.
+4. In `packages/ev_load_mgmt.yaml` replace `tesla_ble_` with your car's prefix, for example
+   `tesla_123456_`, and reload YAML. In the optional wall connector package too.
+5. Check that `binary_sensor.ev_bluetooth_ready` is on and that every value in the `data` of
+   `sensor.ev_car` is right.
+
+Home Assistant keeps the private key of this Bluetooth key in its configuration, so it is also
+in your backups.
 
 ---
 
@@ -99,6 +157,7 @@ command 0.001 and wake-up 0.02 USD.
 | Polling, car awake 11 h a day | 4 USD |
 | Polling, car always awake (Sentry Mode) | 9 USD |
 | This controller, charging every night | 2 USD, never more than about 31 × `evc_api_budget_day` |
+| This controller over Bluetooth | 0 USD, a little if the link drops |
 
 The budget covers only this controller's commands and is an estimate. Polling by Home
 Assistant is not included. Check the real usage on the Tesla developer dashboard.
@@ -114,8 +173,9 @@ To avoid bills, do not add a payment method, or keep the billing limit at 0. Tes
 change its prices and credit at any time, so check
 [Tesla's billing page](https://developer.tesla.com/docs/fleet-api/billing-and-limits).
 
-> ⚠️ **If Tesla closes the API during a charge**, the charge continues at its last current,
-> and nothing here can lower or stop it. Use the Tesla app or the car.
+> ⚠️ **If Tesla closes the API during a charge** and you do not use Bluetooth, the charge
+> continues at its last current, and nothing here can lower or stop it. Use the Tesla app or
+> the car.
 
 ---
 
@@ -123,19 +183,23 @@ change its prices and credit at any time, so check
 
 **Beta.** Tested live with a Model 3, a Gen 3 Wall Connector, a Shelly Pro 3EM and a
 3 × 25 A main fuse on Home Assistant 2026.12. The current was lowered in about 15 seconds
-in a real overload, and raised again when there was room. The logic is also tested against
-a simulated house and car.
+in a real overload, and raised again when there was room. Over Bluetooth the new current was
+in use 6 to 9 seconds after the command, both when lowering and when raising. With the wall
+connector sync, a stop in the Tesla app was noticed in 4 seconds, and the controller left the
+charge stopped. The logic is also tested against a simulated house and car.
 
-Not tested with a real car yet: long-term use, price and time window control, other
-models, other meters, single-phase homes, and the wall connector sync.
+Not tested with a real car yet: long-term use, price and time window control, starting,
+stopping and waking the car over Bluetooth, other models, other meters, and single-phase homes.
 
 **Known limitations**
 
-- Everything goes through Tesla's cloud. Without internet nothing can be controlled.
-- If Home Assistant restarts while the car sleeps, the car's data is unknown and charging
-  is not started until the car wakes up, for example when you open the Tesla app.
-- A charge started or stopped in the Tesla app can go unnoticed for 10 minutes without the optional
-  wall connector sync.
+- Without Bluetooth everything goes through Tesla's cloud, and without internet nothing can be
+  controlled.
+- Without Bluetooth: if Home Assistant restarts while the car sleeps, the car's data is unknown
+  and charging is not started until the car wakes up, for example when you open the Tesla app.
+- A charge started in the Tesla app can go unnoticed for about 10 minutes without the optional
+  wall connector sync, also with Bluetooth: an idle car is read rarely so that it can fall
+  asleep. A stop is noticed in seconds with Bluetooth, otherwise in 10 minutes.
 - With solar panels or a battery, many meters show exported current as a positive number.
   The controller then sees load that is not there and lowers the current for no reason.
 - One car only.
@@ -149,6 +213,7 @@ models, other meters, single-phase homes, and the wall connector sync.
   this guide uses [FleetKey.net](https://fleetkey.net), which hosts it for you.
 - A **virtual key** paired to the vehicle (required for command signing on
   Model 3 / Y / newer S / X).
+- For Bluetooth, see [what you need](#what-you-need).
 - A whole-house energy meter exposing **per-phase current** (e.g. Shelly Pro
   3EM) — only needed for the load-balancing mode. It should report at least every
   10 seconds. A slower meter reacts slower, and one slower than a minute keeps the
@@ -231,7 +296,9 @@ Set your limits, then flip on the modes you want:
 > connection is down, so a lower maximum leaves more room for the house.
 
 **Test before you trust it:** turn on load balancing, start charging, switch on a
-large load and check that the current drops within about half a minute.
+large load and check that the current drops within about half a minute. With Bluetooth,
+check also that `evc_api_cost_today` stays at 0: if it grows, commands do not get through
+over Bluetooth.
 
 ---
 

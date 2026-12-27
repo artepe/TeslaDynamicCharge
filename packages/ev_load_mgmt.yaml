@@ -1,6 +1,7 @@
 # =============================================================================
 # EV charging load management for a Tesla via the Home Assistant
-# "Tesla Fleet" integration (wireless, cloud API, no wallbox required).
+# "Tesla Fleet" integration (wireless, cloud API, no wallbox required) and,
+# optionally, over Bluetooth with the "Tesla BLE" integration.
 #
 # Three independent, individually switchable control modes:
 #   * Dynamic load balancing: keep the max phase current under the main fuse
@@ -9,8 +10,8 @@
 #
 # SAFETY
 #   evc_master_enable is OFF until you turn it on. The controller only acts while
-#   the car is at home. Load balancing is a SOFT cap over the Tesla cloud API; it
-#   is NOT a substitute for a correctly sized fuse/breaker.
+#   the car is at home. Load balancing is a SOFT cap over Bluetooth or the Tesla
+#   cloud API; it is NOT a substitute for a correctly sized fuse/breaker.
 #
 # -----------------------------------------------------------------------------
 # >>> EDIT THESE to match your own entities (search and replace in this file):
@@ -21,6 +22,8 @@
 #     number.charge_current, switch.charge, sensor.charging, number.charge_limit,
 #     sensor.battery_level, binary_sensor.charge_cable, binary_sensor.status,
 #     device_tracker.location
+#   Tesla BLE entities, optional: replace tesla_ble_ with your car's prefix, e.g.
+#   tesla_123456_. Without Bluetooth leave them as they are, they are then not used.
 #
 # Entities created here get their ID from their NAME (sensor.ev_…), not from
 # unique_id. tests/test_controller.py checks that every reference exists.
@@ -141,6 +144,101 @@ input_datetime:
 # Derived state
 # ----------------------------------------------------------------------------
 template:
+  # The car, over Bluetooth when it answers and otherwise from Tesla's cloud. Everything
+  # below reads the car only from the ev_car entities.
+  - binary_sensor:
+      # The link is up and the car accepts the key. Commands can be sent.
+      - name: EV Bluetooth ready
+        unique_id: evc_bluetooth_ready
+        state: "{{ is_number(states('number.tesla_ble_charging_amps')) }}"
+      # The data was read in the last two minutes, or the car sleeps and nothing changes.
+      # An idle car is read only every 11 minutes, so that it can fall asleep.
+      - name: EV Bluetooth fresh
+        unique_id: evc_bluetooth_fresh
+        state: >-
+          {{ is_number(states('number.tesla_ble_charging_amps'))
+             and (not state_attr('number.tesla_ble_charging_amps','stale')
+                  or is_state('binary_sensor.tesla_ble_asleep','on')) }}
+
+  - sensor:
+      # The newest data wins. When Bluetooth is lost, its last values stay until the cloud has
+      # been polled after that: older cloud values do not know about the commands sent over
+      # Bluetooth, and a too high current would make the controller raise instead of lower.
+      - name: EV car
+        unique_id: evc_car
+        state: >-
+          {% if is_state('binary_sensor.ev_bluetooth_ready','on') %}bluetooth
+          {% elif states('binary_sensor.status') in ['on','off'] %}cloud
+          {% else %}offline{% endif %}
+        attributes:
+          data: >-
+            {% set rows = {
+              'charging': ['switch.tesla_ble_charging', 'switch.charge'],
+              'state': ['sensor.tesla_ble_charging_state', 'sensor.charging'],
+              'current': ['number.tesla_ble_charging_amps', 'number.charge_current'],
+              'battery': ['sensor.tesla_ble_battery', 'sensor.battery_level'],
+              'limit': ['number.tesla_ble_charge_limit', 'number.charge_limit'],
+              'cable': ['binary_sensor.tesla_ble_charge_cable_connected', 'binary_sensor.charge_cable'],
+              'home': ['device_tracker.tesla_ble_location', 'device_tracker.location']} %}
+            {% set missing = ['unavailable', 'unknown'] %}
+            {% set fresh = states['binary_sensor.ev_bluetooth_fresh'] %}
+            {% set old = this.attributes.get('data') or {} %}
+            {# now() renders this every minute: a value polled again unchanged does not. #}
+            {% set minute = now() %}
+            {% set ns = namespace(data={}) %}
+            {% for key, pair in rows.items() %}
+              {% set ble, fleet = states(pair[0]) | lower, states[pair[1]] %}
+              {% set cloud = fleet is not none and fleet.state not in missing %}
+              {% if fresh is none or states[pair[0]] is none %}
+                {% set value = fleet.state if cloud else 'unavailable' %}
+              {% elif fresh.state == 'on' %}
+                {% set value = old.get(key) if ble in missing else ble %}
+              {% elif cloud and fleet.last_reported > fresh.last_changed %}
+                {% set value = fleet.state %}
+              {% elif ble not in missing %}
+                {% set value = ble %}
+              {% else %}
+                {% set value = old.get(key) if cloud else 'unavailable' %}
+              {% endif %}
+              {% set ns.data = dict(ns.data, **{key: value}) %}
+            {% endfor %}
+            {{ ns.data }}
+
+      - name: EV car charging state
+        unique_id: evc_car_charging_state
+        availability: "{{ (state_attr('sensor.ev_car','data') or {}).get('state') not in [none, 'unavailable'] }}"
+        state: "{{ (state_attr('sensor.ev_car','data') or {}).get('state') }}"
+      # The current that the car has been told to use, not the measured one.
+      - name: EV car current
+        unique_id: evc_car_current
+        unit_of_measurement: A
+        availability: "{{ is_number((state_attr('sensor.ev_car','data') or {}).get('current')) }}"
+        state: "{{ (state_attr('sensor.ev_car','data') or {}).get('current') }}"
+      - name: EV car battery
+        unique_id: evc_car_battery
+        unit_of_measurement: "%"
+        availability: "{{ is_number((state_attr('sensor.ev_car','data') or {}).get('battery')) }}"
+        state: "{{ (state_attr('sensor.ev_car','data') or {}).get('battery') }}"
+      - name: EV car charge limit
+        unique_id: evc_car_charge_limit
+        unit_of_measurement: "%"
+        availability: "{{ is_number((state_attr('sensor.ev_car','data') or {}).get('limit')) }}"
+        state: "{{ (state_attr('sensor.ev_car','data') or {}).get('limit') }}"
+
+  - binary_sensor:
+      - name: EV car charging
+        unique_id: evc_car_charging
+        availability: "{{ (state_attr('sensor.ev_car','data') or {}).get('charging') in ['on','off'] }}"
+        state: "{{ (state_attr('sensor.ev_car','data') or {}).get('charging') == 'on' }}"
+      - name: EV car plugged in
+        unique_id: evc_car_plugged_in
+        availability: "{{ (state_attr('sensor.ev_car','data') or {}).get('cable') in ['on','off'] }}"
+        state: "{{ (state_attr('sensor.ev_car','data') or {}).get('cable') == 'on' }}"
+      - name: EV car home
+        unique_id: evc_car_home
+        availability: "{{ (state_attr('sensor.ev_car','data') or {}).get('home') not in [none, 'unavailable'] }}"
+        state: "{{ (state_attr('sensor.ev_car','data') or {}).get('home') == 'home' }}"
+
   - sensor:
       - name: EV spot price c/kWh
         unique_id: evc_price_c_kwh
@@ -176,8 +274,8 @@ template:
         unique_id: evc_allowed
         state: >-
           {{ is_state('input_boolean.evc_master_enable','on')
-             and is_state('binary_sensor.charge_cable','on')
-             and is_state('device_tracker.location','home')
+             and is_state('binary_sensor.ev_car_plugged_in','on')
+             and is_state('binary_sensor.ev_car_home','on')
              and (not is_state('input_boolean.evc_spot_enable','on')
                   or (states('sensor.ev_spot_price_c_kwh') | float(999)
                       <= states('input_number.evc_spot_threshold_c') | float(-999)))
@@ -201,7 +299,7 @@ template:
         unique_id: evc_room_raise
         delay_on: "00:02:00"
         state: >-
-          {{ is_state('switch.charge','on')
+          {{ is_state('binary_sensor.ev_car_charging','on')
              and states('sensor.ev_house_max_phase_current') | float(999) + 3
                  <= states('input_number.evc_fuse_limit_a') | float(0)
                     - states('input_number.evc_margin_a') | float(2) }}
@@ -211,7 +309,7 @@ template:
         unique_id: evc_over_limit
         delay_on: "00:01:00"
         state: >-
-          {{ is_state('switch.charge','on')
+          {{ is_state('binary_sensor.ev_car_charging','on')
              and states('sensor.ev_house_max_phase_current') | float(0)
                  > states('input_number.evc_fuse_limit_a') | float(0)
                    - states('input_number.evc_margin_a') | float(2) }}
@@ -223,8 +321,8 @@ automation:
   - id: evc_controller
     alias: EV charge controller
     description: >-
-      Load balancing, spot-price and time-window control of Tesla charging over the
-      Fleet API. Lowers current at once, raises it after 2 minutes of room, pauses when
+      Load balancing, spot-price and time-window control of Tesla charging over
+      Bluetooth or the Fleet API. Lowers current at once, raises it after 2 minutes of room, pauses when
       even the minimum does not fit (unless "never pause" is on), and fails safe when the meter goes silent. Failed
       commands are retried less and less often, and a daily budget stops starts and raises.
     mode: single
@@ -233,21 +331,35 @@ automation:
       - trigger: time_pattern
         seconds: "/10"
     variables:
-      # switch.charge changes as soon as a command succeeds. sensor.charging is only polled
-      # every 10 minutes, so it is used just to rule out a full or disconnected car.
-      charging: "{{ is_state('switch.charge','on') }}"
+      # Bluetooth is free and works without internet. If a command fails, the next try goes
+      # through the cloud, the one after that over Bluetooth again.
+      failures: "{{ states('input_number.evc_failures') | int(0) }}"
+      ready: "{{ is_state('binary_sensor.ev_bluetooth_ready','on') }}"
+      cloud: "{{ states('number.charge_current') not in ['unavailable','unknown'] }}"
+      bluetooth: "{{ ready and (failures % 2 == 0 or not cloud) }}"
+      car_switch: "{{ 'switch.tesla_ble_charging' if bluetooth else 'switch.charge' }}"
+      car_current: "{{ 'number.tesla_ble_charging_amps' if bluetooth else 'number.charge_current' }}"
+      # From the cloud, "charging" changes as soon as a command succeeds, but the charging state is
+      # only polled every 10 minutes. It is used just to rule out a full or disconnected car.
+      charging: "{{ is_state('binary_sensor.ev_car_charging','on') }}"
       allowed: "{{ is_state('binary_sensor.ev_charging_allowed','on') }}"
-      startable: "{{ states('sensor.charging') in ['stopped','charging','starting'] }}"
+      startable: "{{ states('sensor.ev_car_charging_state') in ['stopped','charging','starting'] }}"
       needs_charge: >-
-        {{ states('sensor.battery_level') | float(100) < states('number.charge_limit') | float(0) - 1 }}
-      awake: "{{ is_state('binary_sensor.status','on') }}"
+        {{ states('sensor.ev_car_battery') | float(100) < states('sensor.ev_car_charge_limit') | float(0) - 1 }}
+      awake: >-
+        {{ is_state('binary_sensor.tesla_ble_asleep','off')
+           or (is_state('binary_sensor.status','on') and not is_state('binary_sensor.tesla_ble_asleep','on')) }}
       keep: "{{ is_state('input_boolean.evc_keep_charging','on') }}"
       lb_on: "{{ is_state('input_boolean.evc_loadbalance_enable','on') }}"
-      now_a: "{{ states('number.charge_current') | float(0) }}"
+      # After a failed command Bluetooth may show an old current. The lower value is then the safe
+      # one: a too high one would make the controller raise instead of lower.
+      now_a: >-
+        {{ [states('sensor.ev_car_current') | float(0),
+            states('number.charge_current') | float(99) if failures > 0 else 99] | min }}
       # The car or cable may allow less than evc_max_a. A higher value would be rejected.
       max_a: >-
         {{ [states('input_number.evc_max_a') | float(5),
-            state_attr('number.charge_current','max') | float(99)] | min }}
+            state_attr(car_current,'max') | float(99)] | min }}
       min_a: "{{ [states('input_number.evc_min_a') | float(5), max_a] | min }}"
       fuse: "{{ states('input_number.evc_fuse_limit_a') | float(0) }}"
       limit: "{{ fuse - states('input_number.evc_margin_a') | float(2) }}"
@@ -268,8 +380,8 @@ automation:
       since_command: >-
         {{ as_timestamp(now()) - state_attr('input_datetime.evc_last_command','timestamp') | float(0) }}
       since_amps: >-
-        {{ as_timestamp(now()) - as_timestamp(states['number.charge_current'].last_changed)
-           if states['number.charge_current'] is not none else 0 }}
+        {{ as_timestamp(now()) - as_timestamp(states['sensor.ev_car_current'].last_changed)
+           if states['sensor.ev_car_current'] is not none else 0 }}
       # The meter has reported since the current last changed. Without this the same overload
       # would be cut twice.
       settled: "{{ since_amps >= 15 and meter_age <= since_amps - 8 }}"
@@ -277,18 +389,19 @@ automation:
       steady: >-
         {{ as_timestamp(now()) - state_attr('input_datetime.evc_meter_silent','timestamp') | float(0) >= 900 }}
       since_off: >-
-        {{ as_timestamp(now()) - as_timestamp(states['switch.charge'].last_changed)
-           if states['switch.charge'] is not none else 0 }}
+        {{ as_timestamp(now()) - as_timestamp(states['binary_sensor.ev_car_charging'].last_changed)
+           if states['binary_sensor.ev_car_charging'] is not none else 0 }}
       since_attempt: >-
         {{ as_timestamp(now()) - state_attr('input_datetime.evc_last_attempt','timestamp') | float(0) }}
-      failures: "{{ states('input_number.evc_failures') | int(0) }}"
-      # Wait after 1, 2, 3, 4 and 5 or more failures in a row.
-      backoff: "{{ [0, 20, 60, 120, 300, 900][[failures, 5] | min] }}"
+      # Wait after 1, 2, 3, 4 and 5 or more failures in a row. The controller runs every 10 s.
+      backoff: "{{ [0, 15, 55, 115, 295, 895][[failures, 5] | min] }}"
       spent: >-
         {{ states('input_number.evc_api_cost_today') | float(0)
            if state_attr('input_datetime.evc_last_attempt','timestamp') | float(0)
               >= as_timestamp(today_at('00:00')) else 0 }}
-      budget_left: "{{ spent < states('input_number.evc_api_budget_day') | float(0.05) }}"
+      budget_left: "{{ bluetooth or spent < states('input_number.evc_api_budget_day') | float(0.05) }}"
+      # Seconds to wait until the car's own data shows a new current. A sleeping car wakes up first.
+      patience: "{{ 15 if awake else 75 }}"
       # stop | start | a new current in A | none. Changes leave 1 A spare, which saves commands.
       wanted: >-
         {% if charging %}
@@ -309,7 +422,7 @@ automation:
           {% else %}none{% endif %}
         {% elif allowed and startable and needs_charge and since_off >= 15
                 and not is_state('input_boolean.evc_manual_stop','on')
-                and since_command >= (300 if awake else 900)
+                and since_command >= (300 if awake or ready else 900)
                 and (not lb_on or (fresh and (keep or fits >= min_a)
                                    and is_state('binary_sensor.ev_room_to_charge','on'))) %}start
         {% else %}none{% endif %}
@@ -318,18 +431,22 @@ automation:
         {% if wanted == 'none' or since_attempt < backoff %}none
         {% elif not budget_left and (wanted == 'start' or (wanted is number and wanted > now_a)) %}none
         {% else %}{{ wanted }}{% endif %}
+      # The first current of a charge, calculated without the car's own draw.
+      first_a: "{{ [[fits, min_a] | max, max_a] | min | int if lb_on else max_a | int }}"
     actions:
       # Away from home, or with the master switch off, nothing is ever sent.
       - condition: template
         value_template: >-
           {{ decision != 'none' and is_state('input_boolean.evc_master_enable','on')
-             and is_state('device_tracker.location','home')
-             and is_state('binary_sensor.charge_cable','on') }}
-      # Booked before sending: if a command fails, the run ends here and the failure stays counted.
+             and is_state('binary_sensor.ev_car_home','on')
+             and is_state('binary_sensor.ev_car_plugged_in','on') }}
+      # Booked before sending: if a command fails, the run ends there and the failure stays counted.
       - action: input_number.set_value
         target: { entity_id: input_number.evc_api_cost_today }
         data:
-          value: "{{ (spent + (0.002 if decision == 'start' else 0.001) + (0 if awake else 0.02)) | round(3) }}"
+          value: >-
+            {{ (spent + (0 if bluetooth else (0.002 if decision == 'start' else 0.001) + (0 if awake else 0.02)))
+               | round(3) }}
       - action: input_number.set_value
         target: { entity_id: input_number.evc_failures }
         data: { value: "{{ [failures + 1, 99] | min }}" }
@@ -346,39 +463,55 @@ automation:
           - action: input_datetime.set_datetime
             target: { entity_id: input_datetime.evc_meter_silent }
             data: { timestamp: "{{ as_timestamp(now()) }}" }
+      # Bluetooth commands return before the car has answered, so each one is followed by a wait
+      # for the car's own data. If that does not change in time, the run ends there as failed.
+      # Without Bluetooth the data has already changed when a cloud command returns.
       - choose:
           - conditions: "{{ decision == 'stop' }}"
             sequence:
               - action: input_boolean.turn_on
                 target: { entity_id: input_boolean.evc_own_stop }
               - action: switch.turn_off
-                target: { entity_id: switch.charge }
+                target: { entity_id: "{{ car_switch }}" }
+              - wait_template: "{{ is_state(car_switch,'off') }}"
+                timeout: { seconds: "{{ patience + 30 }}" }
+                continue_on_timeout: false
           # The current is set first. If that fails, the run ends and charging does not start.
           # Both commands wake a sleeping car by themselves.
           - conditions: "{{ decision == 'start' }}"
             sequence:
               - action: number.set_value
-                target: { entity_id: number.charge_current }
-                data: { value: "{{ [[fits, min_a] | max, max_a] | min | int if lb_on else max_a | int }}" }
+                target: { entity_id: "{{ car_current }}" }
+                data: { value: "{{ first_a }}" }
+              - wait_template: "{{ states(car_current) | float(-1) == first_a }}"
+                timeout: { seconds: "{{ patience }}" }
+                continue_on_timeout: false
               - action: input_boolean.turn_off
                 target: { entity_id: input_boolean.evc_own_stop }
               - action: switch.turn_on
-                target: { entity_id: switch.charge }
+                target: { entity_id: "{{ car_switch }}" }
+              - wait_template: "{{ is_state(car_switch,'on') }}"
+                timeout: { seconds: "{{ patience + 30 }}" }
+                continue_on_timeout: false
         default:
           - action: number.set_value
-            target: { entity_id: number.charge_current }
+            target: { entity_id: "{{ car_current }}" }
             data: { value: "{{ decision | int }}" }
+          - wait_template: "{{ states('sensor.ev_car_current') | float(-1) == decision | float(0) }}"
+            timeout: { seconds: "{{ patience }}" }
+            continue_on_timeout: false
       - action: input_number.set_value
         target: { entity_id: input_number.evc_failures }
         data: { value: 0 }
 
-  # After a failed poll the Tesla entities stay unavailable until the next poll, up to 10
-  # minutes, and nothing can be controlled. Ask again every minute for the first hour.
-  # The hour limits the cost if Tesla keeps answering with billable errors.
-  # It also asks 45 s after a start, to see whether the car really charges.
+  # Not needed while Bluetooth works. After a failed poll the Tesla Fleet entities stay
+  # unavailable until the next poll, up to 10 minutes, and nothing can be controlled. Ask again
+  # every minute for the first hour. The hour limits the cost if Tesla keeps answering with
+  # billable errors. It also asks once when Bluetooth has been lost for a minute, and 45 s after
+  # a start, to see whether the car really charges.
   - id: evc_refresh
     alias: EV refresh after outage
-    description: Fetches the car's data every minute while it is unavailable and the master switch is on.
+    description: Fetches the car's data from the cloud when it is missing or older than a lost Bluetooth connection.
     mode: single
     max_exceeded: silent
     triggers:
@@ -386,7 +519,7 @@ automation:
         minutes: "/1"
         id: outage
       - trigger: state
-        entity_id: switch.charge
+        entity_id: binary_sensor.ev_car_charging
         from: "off"
         to: "on"
         for: "00:00:45"
@@ -394,15 +527,24 @@ automation:
     conditions:
       - condition: template
         value_template: >-
+          {% set t = as_timestamp(now()) %}
+          {% set lost = as_timestamp(states['binary_sensor.ev_bluetooth_fresh'].last_changed) %}
+          {% set polled = states['binary_sensor.status'] %}
           {{ is_state('input_boolean.evc_master_enable','on')
-             and (states('sensor.charging') not in ['charging','starting'] if trigger.id == 'started'
-                  else is_state('switch.charge','unavailable')
-                       and as_timestamp(now()) - as_timestamp(states['switch.charge'].last_changed) < 3600) }}
+             and not is_state('binary_sensor.ev_bluetooth_fresh','on')
+             and (states('sensor.ev_car_charging_state') not in ['charging','starting'] if trigger.id == 'started'
+                  else (is_state('switch.charge','unavailable')
+                        and t - as_timestamp(states['switch.charge'].last_changed) < 3600)
+                       or (states['number.tesla_ble_charging_amps'] is not none and polled is not none
+                           and 60 <= t - lost < 3600 and as_timestamp(polled.last_reported) < lost
+                           and (not is_state('binary_sensor.ev_bluetooth_ready','on')
+                                or is_state('binary_sensor.ev_car_charging','on')
+                                or is_state('switch.charge','on')))) }}
     actions:
       - action: homeassistant.update_entity
         data: { entity_id: switch.charge }
 
-  # A charge stopped in the Tesla app, in the car or with switch.charge is not started again
+  # A charge stopped in the Tesla app, in the car or in Home Assistant is not started again
   # until it is started by hand, the cable is unplugged, or the master switch is turned on again.
   - id: evc_manual_stop
     alias: EV manual stop
@@ -410,23 +552,23 @@ automation:
     mode: queued
     triggers:
       - trigger: state
-        entity_id: sensor.charging
+        entity_id: sensor.ev_car_charging_state
         from: ["charging", "starting"]
         to: "stopped"
         id: stopped
-      # Stopped in Home Assistant: sensor.charging follows only at the next poll.
+      # Stopped with switch.charge: the charging state follows only at the next poll.
       - trigger: state
-        entity_id: switch.charge
+        entity_id: binary_sensor.ev_car_charging
         from: "on"
         to: "off"
         for: "00:00:05"
         id: stopped_here
       - trigger: state
-        entity_id: sensor.charging
+        entity_id: sensor.ev_car_charging_state
         to: ["charging", "starting"]
         id: clear
       - trigger: state
-        entity_id: binary_sensor.charge_cable
+        entity_id: binary_sensor.ev_car_plugged_in
         from: "on"
         to: "off"
         id: clear
@@ -447,9 +589,10 @@ automation:
               {{ is_state('input_boolean.evc_master_enable','on')
                  and is_state('input_boolean.evc_own_stop','off')
                  and is_state('input_boolean.evc_manual_stop','off')
-                 and is_state('binary_sensor.charge_cable','on')
-                 and is_state('device_tracker.location','home')
-                 and (trigger.id == 'stopped' or states('sensor.charging') in ['charging','starting']) }}
+                 and is_state('binary_sensor.ev_car_plugged_in','on')
+                 and is_state('binary_sensor.ev_car_home','on')
+                 and (trigger.id == 'stopped'
+                      or states('sensor.ev_car_charging_state') in ['charging','starting']) }}
             sequence:
               - action: input_boolean.turn_on
                 target: { entity_id: input_boolean.evc_manual_stop }
@@ -481,7 +624,7 @@ automation:
         id: overload
     conditions:
       - condition: template
-        value_template: "{{ trigger.id != 'overload' or is_state('switch.charge','on') }}"
+        value_template: "{{ trigger.id != 'overload' or is_state('binary_sensor.ev_car_charging','on') }}"
     actions:
       - action: persistent_notification.create
         data:
@@ -490,7 +633,8 @@ automation:
           message: >-
             {% if trigger.id == 'failing' %}Three commands to the car have failed in a row. A charge in
             progress continues at its last current, so load balancing is NOT working. Check the
-            Tesla app, and the usage and billing page at developer.tesla.com.
+            Tesla app, the Bluetooth connection if you use it, and the usage and billing page at
+            developer.tesla.com.
             {% elif trigger.id == 'overload' %}A phase has been over the main fuse limit for two minutes while
             the car is charging. Switch off other loads or stop the charge.
             {% else %}The daily command budget is used up. Charging is not started or raised again
